@@ -1,0 +1,116 @@
+defmodule PhoenixWebTransport.Supervisor do
+  @moduledoc """
+  Production supervision tree for a WebTransport listener and its sessions.
+
+  Starts four children under `:one_for_one` in exact startup order (so OTP
+  terminates them in reverse order during graceful shutdown):
+
+    1. `Registry` (`:duplicate`) tracking live WebTransport session pids
+    2. `DynamicSupervisor` supervising individual session processes (`:temporary`)
+    3. Backend listener (`PhoenixWebTransport.Quic.Listener`)
+    4. `PhoenixWebTransport.Drainer` signalling live sessions on shutdown before
+       the UDP listener closes
+
+  ## Example
+
+      # In application.ex after MyAppWeb.Endpoint
+      {PhoenixWebTransport.Supervisor,
+       endpoint: MyAppWeb.Endpoint,
+       port: 4433}
+  """
+
+  use Supervisor
+
+  alias PhoenixWebTransport.{Backend, Drainer, Router}
+
+  @doc "Starts the WebTransport supervision tree unless `enabled: false`."
+  @spec start_link(keyword()) :: Supervisor.on_start()
+  def start_link(opts) when is_list(opts) do
+    if Keyword.get(opts, :enabled, true) do
+      name = Keyword.get(opts, :name, __MODULE__)
+      Supervisor.start_link(__MODULE__, {name, opts}, name: name)
+    else
+      :ignore
+    end
+  end
+
+  @doc "Returns the UDP port bound by the supervised listener."
+  @spec port(Supervisor.supervisor()) :: :inet.port_number()
+  def port(supervisor \\ __MODULE__) do
+    listener_pid = child_pid!(supervisor, :listener)
+    GenServer.call(listener_pid, :port)
+  end
+
+  @doc "Returns all currently registered live session pids under `supervisor`."
+  @spec sessions(Supervisor.supervisor()) :: [pid()]
+  def sessions(supervisor \\ __MODULE__) do
+    supervisor
+    |> child_pid!(:drainer)
+    |> Drainer.sessions()
+  end
+
+  @impl true
+  def init({name, opts}) do
+    backend = Keyword.get(opts, :backend, :quic)
+    {:ok, listener_mod} = Backend.resolve(backend)
+    routes = Router.compile(opts)
+
+    {registry, session_sup, listener_name, server_name, drainer_name} = derive_names(name, opts)
+
+    listener_opts =
+      opts
+      |> Keyword.put(:name, listener_name)
+      |> Keyword.put(:server_name, server_name)
+      |> Keyword.put(:registry, registry)
+      |> Keyword.put(:session_supervisor, session_sup)
+      |> Keyword.put(:routes, routes)
+
+    drainer_opts = [
+      name: drainer_name,
+      registry: registry,
+      endpoint: Keyword.get(opts, :endpoint),
+      batch_size: Keyword.get(opts, :drain_batch_size, 10_000),
+      batch_interval: Keyword.get(opts, :drain_batch_interval, 2_000),
+      drain_timeout: Keyword.get(opts, :drain_timeout, 5_000)
+    ]
+
+    children = [
+      Supervisor.child_spec({Registry, keys: :duplicate, name: registry}, id: :registry),
+      Supervisor.child_spec({DynamicSupervisor, strategy: :one_for_one, name: session_sup},
+        id: :session_supervisor
+      ),
+      Supervisor.child_spec({listener_mod, listener_opts}, id: :listener),
+      Supervisor.child_spec({Drainer, drainer_opts}, id: :drainer)
+    ]
+
+    Supervisor.init(children, strategy: :one_for_one)
+  end
+
+  defp child_pid!(supervisor, child_id) do
+    supervisor
+    |> Supervisor.which_children()
+    |> Enum.find_value(fn
+      {^child_id, pid, _type, _mods} when is_pid(pid) -> pid
+      _ -> nil
+    end) || raise "WebTransport supervisor child #{inspect(child_id)} is not running"
+  end
+
+  defp derive_names(name, opts) when is_atom(name) do
+    registry = Keyword.get(opts, :registry, Module.concat(name, Registry))
+    session_sup = Keyword.get(opts, :session_supervisor, Module.concat(name, SessionSupervisor))
+    listener_name = Keyword.get(opts, :listener_name, Module.concat(name, Listener))
+    server_name = Keyword.get(opts, :server_name, listener_name)
+    drainer_name = Keyword.get(opts, :drainer_name, Module.concat(name, Drainer))
+    {registry, session_sup, listener_name, server_name, drainer_name}
+  end
+
+  defp derive_names(_name, opts) do
+    {
+      Keyword.fetch!(opts, :registry),
+      Keyword.fetch!(opts, :session_supervisor),
+      Keyword.fetch!(opts, :listener_name),
+      Keyword.get(opts, :server_name, Keyword.fetch!(opts, :listener_name)),
+      Keyword.fetch!(opts, :drainer_name)
+    }
+  end
+end

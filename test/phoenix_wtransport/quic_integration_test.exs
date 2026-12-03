@@ -1,0 +1,459 @@
+defmodule PhoenixWebTransport.QuicIntegrationTest do
+  use ExUnit.Case, async: false
+
+  alias PhoenixWebTransport.{Cert, Frame, LaneSerializer}
+  alias PhoenixWebTransport.Quic.Listener
+
+  defmodule TestSocket do
+    @behaviour Phoenix.Socket.Transport
+
+    def child_spec(_opts), do: :ignore
+
+    def connect(config) do
+      test_pid = Application.get_env(:phoenix_wtransport, :test_notify_pid)
+      if test_pid, do: send(test_pid, {:socket_connect, self(), config})
+      {:ok, %{test_pid: test_pid}}
+    end
+
+    def init(state) do
+      if state.test_pid, do: send(state.test_pid, {:socket_init, self()})
+      {:ok, state}
+    end
+
+    def handle_in({"split", opcode: :text}, state) do
+      msg = %Phoenix.Socket.Message{
+        topic: "lv:phx-1",
+        event: "diff",
+        payload: %{0 => "root", c: %{1 => %{0 => "pulse"}, 2 => %{0 => "heavy"}}},
+        join_ref: "1",
+        ref: nil
+      }
+
+      {:socket_push, :binary, container} = LaneSerializer.encode!(msg)
+      {:reply, :ok, {:binary, container}, state}
+    end
+
+    def handle_in({"barrier", opcode: :text}, state) do
+      msg = %Phoenix.Socket.Message{
+        topic: "lv:phx-1",
+        event: "diff",
+        payload: %{e: [["flash", %{ok: true}]], c: %{1 => %{0 => "updated"}}},
+        join_ref: "1",
+        ref: nil
+      }
+
+      {:socket_push, :binary, container} = LaneSerializer.encode!(msg)
+      {:reply, :ok, {:binary, container}, state}
+    end
+
+    def handle_in({"ping_dgram", opcode: :text}, state) do
+      {:reply, :ok, {:datagram, :text, "pong_dgram"}, state}
+    end
+
+    def handle_in({payload, opcode: opcode}, state) do
+      if state.test_pid, do: send(state.test_pid, {:socket_in, opcode, payload})
+      {:ok, state}
+    end
+
+    def handle_info(%Phoenix.Socket.Broadcast{event: "disconnect"}, state) do
+      {:stop, {:shutdown, :disconnected}, 1001, state}
+    end
+
+    def handle_info(:socket_drain, state) do
+      {:stop, {:shutdown, :restart}, state}
+    end
+
+    def handle_info(_msg, state), do: {:ok, state}
+
+    def terminate(reason, state) do
+      if state.test_pid, do: send(state.test_pid, {:socket_terminate, reason})
+      :ok
+    end
+  end
+
+  @tag :tmp_dir
+  test "serves WebTransport handshake, multi-lane frames, and 1001 close capsule end-to-end", %{
+    tmp_dir: dir
+  } do
+    %{client: client, sid: sid, session_pid: session_pid} =
+      start_wt_session(dir,
+        listener_opts: [check_origin: ["https://localhost"]],
+        connect_path: "/live/webtransport?vsn=2.0.0",
+        origin: "https://localhost"
+      )
+
+    send_client_frame(client, sid, :text, "split")
+
+    # Collect uni streams opened by server (lanes 0, 1, 2)
+    received = collect_lane_frames(client, sid, %{}, 5_000, %{0 => 1, 1 => 1, 2 => 1})
+
+    [{:text, lane0_json}] = received[0]
+    [{:text, lane1_json}] = received[1]
+    [{:text, lane2_json}] = received[2]
+
+    assert Jason.decode!(lane0_json) == ["1", nil, "lv:phx-1", "diff", %{"0" => "root"}]
+
+    assert Jason.decode!(lane1_json) == [
+             "1",
+             nil,
+             "lv:phx-1",
+             "diff",
+             %{"c" => %{"1" => %{"0" => "pulse"}}}
+           ]
+
+    assert Jason.decode!(lane2_json) == [
+             "1",
+             nil,
+             "lv:phx-1",
+             "diff",
+             %{"c" => %{"2" => %{"0" => "heavy"}}}
+           ]
+
+    # Trigger 4-tuple disconnect broadcast -> expects CLOSE_WEBTRANSPORT_SESSION (1001) + fin
+    send(session_pid, %Phoenix.Socket.Broadcast{event: "disconnect", payload: %{}, topic: "u:1"})
+    assert_receive {:socket_terminate, :closed}, 5_000
+
+    {capsules, true} = collect_connect_capsules(client, sid, <<>>, [], 5_000)
+    assert [{0x2843, <<1001::32>>}] = capsules
+  end
+
+  @tag :tmp_dir
+  test "sends DRAIN and 1012 CLOSE capsules on :socket_drain", %{tmp_dir: dir} do
+    %{client: client, sid: sid, session_pid: session_pid} = start_wt_session(dir)
+
+    send(session_pid, :socket_drain)
+    assert_receive {:socket_terminate, :closed}, 5_000
+
+    {capsules, true} = collect_connect_capsules(client, sid, <<>>, [], 5_000)
+    assert [{0x78AE, <<>>}, {0x2843, <<1012::32, "service restart">>}] = capsules
+  end
+
+  @tag :tmp_dir
+  test "falls back to control lane 0 when peer max_streams_uni limit is reached", %{tmp_dir: dir} do
+    # HTTP/3 opens 3 uni streams (control, qpack encoder, qpack decoder);
+    # limit 4 leaves room only for WebTransport control lane 0.
+    %{client: client, sid: sid} = start_wt_session(dir, quic_opts: %{max_streams_uni: 4})
+
+    send_client_frame(client, sid, :text, "split")
+
+    received = collect_lane_frames(client, sid, %{}, 5_000, %{0 => 3})
+    assert Map.keys(received) == [0]
+
+    decoded = Enum.map(received[0], fn {:text, json} -> Jason.decode!(json) end)
+    assert ["1", nil, "lv:phx-1", "diff", %{"0" => "root"}] in decoded
+    assert ["1", nil, "lv:phx-1", "diff", %{"c" => %{"1" => %{"0" => "pulse"}}}] in decoded
+    assert ["1", nil, "lv:phx-1", "diff", %{"c" => %{"2" => %{"0" => "heavy"}}}] in decoded
+  end
+
+  @tag :tmp_dir
+  test "rejects oversized inbound frames with close code 1009", %{tmp_dir: dir} do
+    %{client: client, sid: sid} =
+      start_wt_session(dir, listener_opts: [max_frame_size: 32])
+
+    send_client_frame(client, sid, :text, String.duplicate("x", 64))
+    assert_receive {:socket_terminate, :closed}, 5_000
+
+    {capsules, true} = collect_connect_capsules(client, sid, <<>>, [], 5_000)
+    assert [{0x2843, <<1009::32, "frame too large">>}] = capsules
+  end
+
+  @tag :tmp_dir
+  test "delivers causal barrier on lane 0, RFC 9297 datagrams, runtime controls, and telemetry",
+       %{
+         tmp_dir: dir
+       } do
+    test_pid = self()
+    handler_id = "wt-phase4-test-#{System.unique_integer([:positive])}"
+
+    :telemetry.attach_many(
+      handler_id,
+      [
+        [:phoenix_wtransport, :listener, :start],
+        [:phoenix_wtransport, :session, :connect],
+        [:phoenix_wtransport, :lane, :send],
+        [:phoenix_wtransport, :datagram, :send],
+        [:phoenix_wtransport, :datagram, :receive]
+      ],
+      fn event, measurements, metadata, _cfg ->
+        send(test_pid, {:telemetry_event, event, measurements, metadata})
+      end,
+      nil
+    )
+
+    on_exit(fn -> :telemetry.detach(handler_id) end)
+
+    %{client: client, sid: sid, session_pid: session_pid} =
+      start_wt_session(dir,
+        listener_opts: [
+          max_lanes: 8,
+          max_data: 1_048_576,
+          max_receive_window: 524_288,
+          socket_backend: :socket
+        ]
+      )
+
+    # 1) Runtime inspection & congestion control APIs
+    assert {:ok, info} = PhoenixWebTransport.session_info(session_pid)
+    assert info.session_id == sid
+    assert info.datagrams_enabled? == true
+    assert info.max_datagram_size > 0
+    assert {:ok, stats} = PhoenixWebTransport.path_stats(session_pid)
+    assert is_map(stats)
+    assert :ok = PhoenixWebTransport.set_congestion_control(session_pid, :bbr)
+
+    # 2) Causal barrier: component lane 1 + wrapped lane 0 ["__wt_barrier", {"1": 1}, ...]
+    send_client_frame(client, sid, :text, "barrier")
+
+    {received, streams} =
+      collect_lane_frames_with_state(client, sid, %{}, 5_000, %{0 => 1, 1 => 1})
+
+    [{:text, lane0_json}] = received[0]
+    assert ["__wt_barrier", %{"1" => 1}, ctrl_msg] = Jason.decode!(lane0_json)
+    assert List.last(ctrl_msg) == %{"e" => [["flash", %{"ok" => true}]]}
+
+    # 3) RFC 9297 Datagram round-trip + oversized automatic lane-0 fallback
+    :ok = :quic_h3.send_datagram(client, sid, <<0, "ping_dgram">>)
+    assert_receive {:quic_h3, ^client, {:datagram, ^sid, <<0, "pong_dgram">>}}, 5_000
+
+    oversized = String.duplicate("z", info.max_datagram_size + 256)
+    :ok = PhoenixWebTransport.send_datagram(session_pid, oversized, type: :text)
+
+    {received2, _streams} =
+      collect_lane_frames_with_state(client, sid, reset_decoded(streams), 5_000, %{0 => 1})
+
+    assert [{:text, ^oversized}] = received2[0]
+
+    # 4) Stream deadline API on open lane 1
+    assert :ok = PhoenixWebTransport.set_stream_deadline(session_pid, 1, 5_000)
+
+    # 5) Telemetry assertions
+    assert_received {:telemetry_event, [:phoenix_wtransport, :listener, :start], %{port: _},
+                     %{backend: :quic}}
+
+    assert_received {:telemetry_event, [:phoenix_wtransport, :session, :connect], %{count: 1},
+                     %{result: :ok, status: 200}}
+
+    assert_received {:telemetry_event, [:phoenix_wtransport, :lane, :send], %{bytes: _},
+                     %{slot: 0, tier: :control}}
+
+    assert_received {:telemetry_event, [:phoenix_wtransport, :datagram, :receive], %{bytes: 11},
+                     %{backend: :quic}}
+
+    assert_received {:telemetry_event, [:phoenix_wtransport, :datagram, :send], %{bytes: _},
+                     %{result: :ok}}
+
+    assert_received {:telemetry_event, [:phoenix_wtransport, :datagram, :send], %{bytes: _},
+                     %{result: :fallback}}
+  end
+
+  @tag :tmp_dir
+  test "receives concurrent frames across multiple client bidi streams (control + binary upload)",
+       %{tmp_dir: dir} do
+    %{client: client, sid: sid} = start_wt_session(dir)
+
+    # Primary bidi stream sends text control message, secondary bidi stream sends binary upload chunk
+    send_client_frame(client, sid, :text, "ctrl-hello")
+    upload_chunk = :binary.copy(<<0xAB>>, 8_192)
+    send_client_frame(client, sid, :binary, upload_chunk)
+
+    assert_receive {:socket_in, :text, "ctrl-hello"}, 5_000
+    assert_receive {:socket_in, :binary, ^upload_chunk}, 5_000
+  end
+
+  defp start_wt_session(dir, opts \\ []) do
+    Application.put_env(:phoenix_wtransport, :test_notify_pid, self())
+    on_exit(fn -> Application.delete_env(:phoenix_wtransport, :test_notify_pid) end)
+
+    {cert_path, _key_path} = Cert.ensure!(dir)
+
+    [{:Certificate, cert_der, :not_encrypted}] =
+      cert_path |> File.read!() |> :public_key.pem_decode()
+
+    listener_name = :"wt_test_#{System.unique_integer([:positive])}"
+
+    base_listener_opts = [
+      name: listener_name,
+      server_name: listener_name,
+      register: false,
+      endpoint: TestEndpoint,
+      socket: TestSocket,
+      path: "/live",
+      port: 0,
+      cert_dir: dir,
+      check_origin: false
+    ]
+
+    {:ok, listener} =
+      start_supervised(
+        {Listener, Keyword.merge(base_listener_opts, Keyword.get(opts, :listener_opts, []))}
+      )
+
+    port = Listener.port(listener)
+    assert port > 0
+
+    {:ok, client} =
+      :quic_h3.connect("127.0.0.1", port, %{
+        sync: true,
+        cacerts: [cert_der],
+        h3_datagram_enabled: true,
+        quic_opts: Keyword.get(opts, :quic_opts, %{}),
+        settings: %{enable_connect_protocol: 1, h3_datagram: 1, wt_enabled: 1},
+        stream_type_handler: fn
+          :uni, _sid, 0x54 -> :claim
+          :bidi, _sid, 0x41 -> :claim
+          _, _, _ -> :ignore
+        end
+      })
+
+    on_exit(fn ->
+      try do
+        :quic_h3.close(client)
+      catch
+        _, _ -> :ok
+      end
+    end)
+
+    origin_headers =
+      case Keyword.get(opts, :origin) do
+        nil -> []
+        origin -> [{<<"origin">>, origin}]
+      end
+
+    headers =
+      [
+        {<<":method">>, <<"CONNECT">>},
+        {<<":scheme">>, <<"https">>},
+        {<<":authority">>, <<"localhost:#{port}">>},
+        {<<":path">>, Keyword.get(opts, :connect_path, "/live")},
+        {<<":protocol">>, <<"webtransport">>}
+      ] ++ origin_headers
+
+    {:ok, sid} = :quic_h3.request(client, headers, %{end_stream: false})
+    assert_receive {:quic_h3, ^client, {:response, ^sid, 200, _resp_headers}}, 5_000
+    assert_receive {:socket_init, session_pid}, 5_000
+
+    %{client: client, sid: sid, session_pid: session_pid, port: port}
+  end
+
+  defp send_client_frame(client, sid, type, payload) do
+    {:ok, bidi_sid} = :quic_h3.open_bidi_stream(client, 0x41)
+    qc = :quic_h3.get_quic_conn(client)
+
+    client_payload =
+      IO.iodata_to_binary([
+        :quic_varint.encode(0x41),
+        :quic_varint.encode(sid),
+        Frame.encode(type, payload)
+      ])
+
+    :ok = :quic.send_data(qc, bidi_sid, client_payload, false)
+  end
+
+  # Collects until every expected lane has at least the requested frame count.
+  defp collect_lane_frames(client, sid, streams, timeout, expected_counts) do
+    {decoded, _streams} =
+      collect_lane_frames_with_state(client, sid, streams, timeout, expected_counts)
+
+    decoded
+  end
+
+  defp collect_lane_frames_with_state(client, sid, streams, timeout, expected_counts) do
+    decoded = decoded_by_lane(streams)
+
+    done? =
+      Enum.all?(expected_counts, fn {lane, min_count} ->
+        length(Map.get(decoded, lane, [])) >= min_count
+      end)
+
+    if done? do
+      {decoded, streams}
+    else
+      receive do
+        {:quic_h3, ^client, {:stream_type_open, :uni, stream_id, 0x54}} ->
+          streams = Map.put_new(streams, stream_id, {:header, <<>>})
+          collect_lane_frames_with_state(client, sid, streams, timeout, expected_counts)
+
+        {:quic_h3, ^client, {:stream_type_data, :uni, stream_id, data, _fin}} ->
+          streams = feed_uni_data(streams, stream_id, sid, data)
+          collect_lane_frames_with_state(client, sid, streams, timeout, expected_counts)
+
+        {:quic_h3, ^client, {:closed, reason}} ->
+          flunk(
+            "client closed early: #{inspect(reason)}, got: #{inspect(decoded_by_lane(streams))}"
+          )
+
+        {:quic_h3, ^client, {:goaway, last_id}} ->
+          flunk("client received goaway(#{inspect(last_id)})")
+
+        {:socket_terminate, reason} ->
+          flunk("server socket terminated early: #{inspect(reason)}")
+      after
+        timeout ->
+          flunk("timed out waiting for lane frames, got: #{inspect(decoded_by_lane(streams))}")
+      end
+    end
+  end
+
+  defp reset_decoded(streams) do
+    Map.new(streams, fn
+      {stream_id, {:lane, lane, _frames, tail}} -> {stream_id, {:lane, lane, [], tail}}
+      other -> other
+    end)
+  end
+
+  defp feed_uni_data(streams, stream_id, expected_sid, data) do
+    case Map.get(streams, stream_id, {:header, <<>>}) do
+      {:header, buf} ->
+        combined = buf <> data
+
+        with {sess_id, rest} <- decode_varint(combined),
+             true <- sess_id == expected_sid,
+             <<lane::32, frame_bytes::binary>> <- rest do
+          {:ok, frames, tail} = Frame.decode(frame_bytes)
+          Map.put(streams, stream_id, {:lane, lane, frames, tail})
+        else
+          _ -> Map.put(streams, stream_id, {:header, combined})
+        end
+
+      {:lane, lane, frames, buf} ->
+        {:ok, more_frames, tail} = Frame.decode(buf <> data)
+        Map.put(streams, stream_id, {:lane, lane, frames ++ more_frames, tail})
+    end
+  end
+
+  defp decoded_by_lane(streams) do
+    for {_stream_id, {:lane, lane, frames, _tail}} <- streams, into: %{} do
+      {lane, frames}
+    end
+  end
+
+  defp decode_varint(<<0::2, v::6, rest::binary>>), do: {v, rest}
+  defp decode_varint(<<1::2, v::14, rest::binary>>), do: {v, rest}
+  defp decode_varint(<<2::2, v::30, rest::binary>>), do: {v, rest}
+  defp decode_varint(<<3::2, v::62, rest::binary>>), do: {v, rest}
+  defp decode_varint(_), do: :more
+
+  defp collect_connect_capsules(client, sid, buf, acc, timeout) do
+    receive do
+      {:quic_h3, ^client, {:data, ^sid, data, fin}} ->
+        {capsules, rest} = decode_all_capsules(buf <> data, [])
+        all = acc ++ capsules
+
+        if fin do
+          {all, true}
+        else
+          collect_connect_capsules(client, sid, rest, all, timeout)
+        end
+    after
+      timeout ->
+        flunk("timed out waiting for connect stream close capsules, got: #{inspect(acc)}")
+    end
+  end
+
+  defp decode_all_capsules(buf, acc) do
+    case :quic_h3_capsule.decode(buf) do
+      {:ok, {type, val, rest}} -> decode_all_capsules(rest, [{type, val} | acc])
+      {:more, _} -> {Enum.reverse(acc), buf}
+    end
+  end
+end

@@ -1,0 +1,91 @@
+# Scheduling, Flow Control, & Cross-Lane Ordering
+
+Tracks how `phoenix_wtransport` avoids head-of-line blocking, prevents memory exhaustion,
+isolates slow consumers, handles cross-lane ordering, and exposes fine-grained QUIC controls.
+
+## Decision: Priority `:queue` + Watermark Pacing + 3-Tier Lanes + Causal Barriers
+
+- **Chosen (`PLAN.md` Phase 4)**:
+  1. **O(1) `:queue` per slot with incremental byte accounting**: replace `parked ++ chunks`
+     and `List.flatten` in `Quic.Session` with Erlang `:queue` per lane slot, tracked by
+     per-lane and global parked-byte counters.
+  2. **Strict priority-ordered / shortest-first drain**: always drain control lane `0` first,
+     then drain parked component lanes ordered by urgency / smallest pending frame size.
+  3. **Proactive QUIC send-queue pacing (`:quic.get_send_queue_info/1`)**: check `bytes` and
+     `congested` before writing bulk chunks (above bulk threshold / active backpressure, never
+     on fast-path small/control frames) to `:quic.send_data/4`. When send queue depth crosses
+     a soft watermark below `erlang_quic`'s 16 MiB (`16_777_216`) cap, park bulk chunks
+     proactively so control and small interactive frames always have immediate headroom without
+     hitting `:send_queue_full`. Cache `last_urgency` per slot so `:quic.set_stream_priority/4`
+     (`gen_statem:call`) runs only when urgency changes, and use adaptive retry backoff
+     (`2ms -> 5ms -> 10ms -> 20ms -> 50ms`) until `erlang_quic` routes `send_ready` to raw
+     WebTransport stream callers.
+  4. **Manual + adaptive resource & flow-control knobs**:
+     - *Inbound (`Client -> Server`)*: surface QUIC receive limits (`max_data`,
+       `max_stream_data_bidi_remote`, `max_streams_bidi`, `max_receive_window`,
+       `max_owner_queue` via `quic_opts` / top-level flow-control options) paired with early
+       `SessionEngine` bounds (`max_frame_size`, `max_in_buf_bytes`, `max_client_streams`).
+     - *Outbound (`Server -> Client`)*: because QUIC egress windows (`MAX_DATA` /
+       `MAX_STREAM_DATA`) are granted by the *peer* (and `quic_connection` queues up to 16 MiB
+       before refusing with `:send_queue_full`), developers must also be able to bound server
+       memory/CPU directly via `max_parked_bytes`, per-lane `max_lane_bytes`, `max_lanes`,
+       and explicit overflow policy (`:reset_lane | :drop_oldest | :close_session`), while
+       smart adaptive defaults (3-tier EMA + urgency caching + bulk watermark pacing) handle
+       normal traffic without tuning.
+  5. **3-tier lane isolation**: reserve slot `0` for control, slots `1..K` for small
+     interactive components (payload EMA < 4 KiB), and slots `K+1..max_lanes-1` for bulk
+     components, preventing modulo collisions from trapping small diffs behind heavy diffs or
+     overwriting stream priority. Pin each `cid` to its slot until idle reclamation so
+     per-component order is never violated.
+  6. **Bounded `Frame.decode/2` & inbound limits**: enforce `max_frame_size` (default
+     `16_777_216` bytes), `max_in_buf_bytes`, and `max_client_streams` before buffering.
+  7. **Causal barrier for mixed `push_event` / teardown diffs**: only when a diff splits
+     across `> 1` lanes *and* lane `0` carries dependent payload (`e` events or root/component
+     removals), attach a lightweight `{lane, seq}` barrier on that lane `0` frame so the
+     browser waits (bounded by a 250 ms safety timeout) until companion deltas land. Pure
+     component deltas carry zero barrier overhead.
+  8. **Opt-in RFC 9297 Datagrams & Runtime Controls**: allow unreliable datagrams for
+     ephemeral messages fitting `max_datagram_size` (falling back to streams otherwise), and
+     expose `session_info/1`, `path_stats/1`, `set_congestion_control/2`, and opt-in
+     `set_stream_deadline/4` (never armed by default per frame since each deadline arms a
+     timer inside `quic_connection`).
+
+## Rejected Alternatives
+
+1. **Keep 20 ms polling + modulo `slot_for` + global `@max_parked`**:
+   - *Rejected because*: 20 ms fixed polling stalls fast links unnecessarily, `parked ++ chunks`
+     and `List.flatten` degrade on big queues, modulo slot sharing reintroduces HoL blocking
+     between small and heavy components, and a single stalled heavy lane can exhaust the
+     global 64 MiB buffer and kill the whole session.
+2. **Open one ephemeral unidirectional stream per frame**:
+   - *Rejected because*: exhausts peer `max_streams_uni` limits quickly under 100 ms LiveView
+     ticks and pays varint header framing on every message.
+3. **Global causal sequence barrier across every frame**:
+   - *Rejected because*: reintroduces HoL blocking in the browser reassembly layer whenever
+     one large stream stalls or suffers packet loss.
+
+## Trade-offs
+
+- 3-tier slot pinning trades slight slot imbalance if many components suddenly grow large in
+  one session; idle reclamation rebalances slots safely once a lane's queue drains and stays
+  quiet.
+- Proactive watermark pacing (`get_send_queue_info/1`) adds one local `gen_statem` call per
+  bulk write batch (amortized across 64 KiB chunks) in exchange for preserving low tail latency
+  on interactive lanes.
+
+## Revisit Trigger & Revision Notes
+
+- **2026-12-03 — `erlang_quic 3.3.2` IPC, flow-control, and deadline review**:
+  - Audited `quic_connection.erl` and `quic_h3_connection.erl`: confirmed `set_stream_priority/4`
+    and `get_send_queue_info/1` are synchronous `gen_statem:call` IPCs (so `Quic.Session` must
+    cache `last_urgency` per slot and gate `get_send_queue_info/1` to bulk sends/drains),
+    confirmed `quic_connection` notifies `{quic, QC, send_ready}` only to its direct owner
+    (`quic_h3_connection`, which does not yet forward `send_ready` to raw `:quic.send_data`
+    callers), and confirmed outbound QUIC flow control is peer-governed while inbound QUIC
+    windows (`max_data`, `max_stream_data_*`, `max_streams_*`, `max_receive_window`) are
+    server-configured — motivating explicit developer-configurable outbound quotas alongside
+    adaptive defaults.
+- Replace adaptive retry polling in `Quic.Session` with pure event-driven wakeups as soon as
+  upstream `erlang_quic` delivers `send_ready` notifications for claimed / raw WebTransport
+  streams.
+- Re-evaluate `max_lanes` default (`16`) and tier split ratio based on real mobile traces.
