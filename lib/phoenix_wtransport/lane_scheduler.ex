@@ -160,6 +160,14 @@ defmodule PhoenixWebTransport.LaneScheduler do
       slot == 0 ->
         {:overflow, :close_session, scheduler}
 
+      # Frames are indivisible and already materialized by the caller, so the
+      # shedding policies must admit an idle lane's next frame: dropping it would
+      # silently freeze that component's DOM forever, since LiveView diffs are
+      # deltas. `:close_session` still closes loudly, which is not silent loss.
+      scheduler.overflow != :close_session and current_slot_bytes == 0 and
+          scheduler.parked_bytes == 0 ->
+        {:ok, do_enqueue(scheduler, slot, chunks, added_bytes, urgency)}
+
       true ->
         handle_overflow(scheduler, slot, chunks, added_bytes, urgency)
     end

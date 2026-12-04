@@ -75,6 +75,28 @@ isolates slow consumers, handles cross-lane ordering, and exposes fine-grained Q
 
 ## Revisit Trigger & Revision Notes
 
+- **2026-12-04 — `max_lane_bytes` silently dropped oversized frames**:
+  - *What broke*: `LaneScheduler.enqueue/4` required the **entire** frame to fit
+    `max_lane_bytes` (default 8 MiB) before admitting it. A single LiveView diff larger
+    than that — which the demo itself advertises (`rows=20000&pad=250` is a ~40 MB diff) —
+    was shed by the `:reset_lane` path with **no error and no telemetry a client could see**.
+    Because LiveView diffs are deltas, the lost frame is never re-sent: the component's DOM
+    froze permanently while `phoenix.js` still reported the socket connected. Reproduced in
+    isolation (`40_042_496`-byte frame → `{:overflow, {:reset_lane, 10}}`, `slot_bytes == 0`).
+  - *Why the assumption was wrong*: the per-lane cap was written as if frames were divisible
+    backlog. They are not: `Quic.Session.send_lane/3` hands the scheduler one already-
+    materialized, indivisible frame, so a cap below frame size makes correct traffic
+    undeliverable rather than merely backpressured.
+  - *Fix*: an **idle** lane (`slot_bytes == 0`) and idle global queue
+    (`parked_bytes == 0`) now always admits its next frame, so the caps bound *backlog*
+    instead of frame size. Backlog shedding is unchanged (a second frame on a busy lane is
+    still shed by the configured policy), and control lane `0` plus `:close_session` still
+    fail loudly — silent loss was the bug, a visible close is not.
+  - *Guards*: unit coverage in `lane_scheduler_test.exs` for the idle-admission case and the
+    still-shed-when-busy case, plus a real `erlang_quic` round-trip in
+    `quic_integration_test.exs` proving a 200 KB component diff on a 1 KiB `max_lane_bytes`
+    lane arrives intact.
+
 - **2026-12-03 — `erlang_quic 3.3.2` IPC, flow-control, and deadline review**:
   - Audited `quic_connection.erl` and `quic_h3_connection.erl`: confirmed `set_stream_priority/4`
     and `get_send_queue_info/1` are synchronous `gen_statem:call` IPCs (so `Quic.Session` must

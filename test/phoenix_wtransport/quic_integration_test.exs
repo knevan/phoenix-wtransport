@@ -20,6 +20,21 @@ defmodule PhoenixWebTransport.QuicIntegrationTest do
       {:ok, state}
     end
 
+    def handle_in({"huge", opcode: :text}, state) do
+      # A component diff bigger than the configured max_lane_bytes, like a large
+      # table. It lands on a component lane and must still arrive.
+      msg = %Phoenix.Socket.Message{
+        topic: "lv:phx-1",
+        event: "diff",
+        payload: %{c: %{1 => %{0 => :binary.copy("x", 200_000)}}},
+        join_ref: "1",
+        ref: nil
+      }
+
+      {:socket_push, :binary, container} = LaneSerializer.encode!(msg)
+      {:reply, :ok, {:binary, container}, state}
+    end
+
     def handle_in({"split", opcode: :text}, state) do
       msg = %Phoenix.Socket.Message{
         topic: "lv:phx-1",
@@ -126,6 +141,25 @@ defmodule PhoenixWebTransport.QuicIntegrationTest do
 
     {capsules, true} = collect_connect_capsules(client, sid, <<>>, [], 5_000)
     assert [{0x78AE, <<>>}, {0x2843, <<1012::32, "service restart">>}] = capsules
+  end
+
+  @tag :tmp_dir
+  test "delivers one frame larger than max_lane_bytes instead of silently dropping it", %{
+    tmp_dir: dir
+  } do
+    # Regression: LaneScheduler used to shed a frame bigger than max_lane_bytes
+    # with no error, so a big LiveView diff (a delta) vanished and that
+    # component's DOM froze forever while the session stayed "connected".
+    %{client: client, sid: sid} =
+      start_wt_session(dir,
+        listener_opts: [max_lane_bytes: 1024, max_parked_bytes: 64 * 1024 * 1024]
+      )
+
+    send_client_frame(client, sid, :text, "huge")
+
+    received = collect_lane_frames(client, sid, %{}, 15_000, %{9 => 1})
+    assert [{:text, text}] = received[9]
+    assert byte_size(text) > 200_000
   end
 
   @tag :tmp_dir

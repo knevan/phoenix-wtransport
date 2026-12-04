@@ -53,6 +53,31 @@ defmodule PhoenixWebTransport.LaneSchedulerTest do
     refute LaneScheduler.any_parked?(sched)
   end
 
+  test "admits an oversized frame on an idle lane instead of silently dropping it" do
+    # A single LiveView diff can exceed max_lane_bytes (demo: rows=20000&pad=250
+    # is ~40 MB). Frames are indivisible, so dropping it would freeze that
+    # component's DOM forever because diffs are deltas.
+    sched =
+      LaneScheduler.new(max_lane_bytes: 100, max_parked_bytes: 10_000, overflow: :reset_lane)
+
+    big = :binary.copy("x", 1_000)
+
+    assert {:ok, sched} = LaneScheduler.enqueue(sched, 3, [big], 5)
+    assert LaneScheduler.slot_bytes(sched, 3) == 1_000
+
+    # The cap still bounds backlog: a second frame on a busy lane sheds it.
+    assert {:overflow, {:reset_lane, 3}, sched} = LaneScheduler.enqueue(sched, 3, [big], 5)
+    assert LaneScheduler.slot_bytes(sched, 3) == 0
+  end
+
+  test "still sheds an oversized frame when the global cap is already in use" do
+    sched = LaneScheduler.new(max_lane_bytes: 100, max_parked_bytes: 500, overflow: :reset_lane)
+    {:ok, sched} = LaneScheduler.enqueue(sched, 9, ["abc"], 5)
+
+    assert {:overflow, {:reset_lane, _}, _} =
+             LaneScheduler.enqueue(sched, 1, [:binary.copy("x", 1_000)], 5)
+  end
+
   test "enforces max_lane_bytes and max_parked_bytes with :reset_lane, :drop_oldest, and :close_session" do
     # 1) :reset_lane drops stalled lane and protects other lanes
     sched = LaneScheduler.new(max_lane_bytes: 10, max_parked_bytes: 20, overflow: :reset_lane)
