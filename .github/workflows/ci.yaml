@@ -39,7 +39,7 @@ jobs:
             otp: 29.x
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
 
       - uses: erlef/setup-beam@v1
         with:
@@ -92,7 +92,7 @@ jobs:
             otp: 29.x
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
 
       - uses: erlef/setup-beam@v1
         with:
@@ -129,7 +129,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
 
       - uses: actions/setup-node@v4
         with:
@@ -149,7 +149,7 @@ jobs:
             otp: 29.x
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
 
       - uses: erlef/setup-beam@v1
         with:
@@ -200,7 +200,7 @@ jobs:
             otp: 29.x
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
 
       - uses: erlef/setup-beam@v1
         with:
