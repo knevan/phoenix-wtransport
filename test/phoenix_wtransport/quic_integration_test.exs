@@ -1,7 +1,7 @@
 defmodule PhoenixWebTransport.QuicIntegrationTest do
   use ExUnit.Case, async: false
 
-  alias PhoenixWebTransport.{Cert, Frame, LaneSerializer}
+  alias PhoenixWebTransport.{Cert, Frame, Lanes, LaneSerializer, MemoryBudget}
   alias PhoenixWebTransport.Quic.Listener
 
   defmodule TestSocket do
@@ -50,7 +50,27 @@ defmodule PhoenixWebTransport.QuicIntegrationTest do
       {:reply, :ok, {:binary, container}, state}
     end
 
+    def handle_in({"bulk:" <> tag, opcode: :text}, state) do
+      [cid_str, size_str] = String.split(tag, ":")
+      cid = String.to_integer(cid_str)
+      size = String.to_integer(size_str)
+      if state.test_pid, do: send(state.test_pid, {:socket_bulk, self(), cid})
+
+      msg = %Phoenix.Socket.Message{
+        topic: "lv:phx-1",
+        event: "diff",
+        payload: %{c: %{cid => %{0 => :binary.copy("x", size)}}},
+        join_ref: "1",
+        ref: nil
+      }
+
+      {:socket_push, :binary, container} = LaneSerializer.encode!(msg)
+      {:reply, :ok, {:binary, container}, state}
+    end
+
     def handle_in({"split", opcode: :text}, state) do
+      if state.test_pid, do: send(state.test_pid, {:socket_split, self()})
+
       msg = %Phoenix.Socket.Message{
         topic: "lv:phx-1",
         event: "diff",
@@ -194,6 +214,151 @@ defmodule PhoenixWebTransport.QuicIntegrationTest do
     # its 150 ms close-grace window.
     {capsules, _fin} = collect_connect_capsules(client, sid, <<>>, [], 10_000)
     assert [{0x2843, <<1009::32, "outbound frame too large">>}] = capsules
+  end
+
+  @tag :tmp_dir
+  test "admits outbound frame at exact max_outbound_frame_bytes payload boundary", %{tmp_dir: dir} do
+    # Compute exact encoded JSON payload size for cid 1 with 5_000 bytes so headers
+    # push the total wire chunks past payload_size; boundary must still succeed.
+    msg = %Phoenix.Socket.Message{
+      topic: "lv:phx-1",
+      event: "diff",
+      payload: %{c: %{1 => %{0 => :binary.copy("x", 5_000)}}},
+      join_ref: "1",
+      ref: nil
+    }
+
+    {:socket_push, :binary, container} = LaneSerializer.encode!(msg)
+    [{1, {:text, exact_json}}] = Lanes.frames_for_push({:binary, container})
+    exact_payload_size = byte_size(exact_json)
+
+    %{client: client, sid: sid} =
+      start_wt_session(dir, listener_opts: [max_outbound_frame_bytes: exact_payload_size])
+
+    send_client_frame(client, sid, :text, "oversized")
+    received = collect_lane_frames(client, sid, %{}, 5_000, %{9 => 1})
+    assert [{:text, ^exact_json}] = received[9]
+  end
+
+  @tag :tmp_dir
+  test "MemoryBudget tracks exact wire bytes on multi-lane drain", %{tmp_dir: dir} do
+    budget = MemoryBudget.new(100_000)
+
+    %{client: client, sid: sid, session_pid: pid} =
+      start_wt_session(dir, listener_opts: [memory_budget: budget])
+
+    send_client_frame(client, sid, :text, "split")
+    _received = collect_lane_frames(client, sid, %{}, 5_000, %{0 => 1, 1 => 1, 2 => 1})
+    _ = :sys.get_state(pid)
+    assert MemoryBudget.used(budget) == 0
+  end
+
+  @tag :tmp_dir
+  test "MemoryBudget tracks deferred-control parked bytes and releases them on close", %{
+    tmp_dir: dir
+  } do
+    budget = MemoryBudget.new(100_000)
+
+    %{client: client, sid: sid, session_pid: pid} =
+      start_wt_session(dir,
+        listener_opts: [memory_budget: budget],
+        quic_opts: %{max_streams_uni: 3}
+      )
+
+    send_client_frame(client, sid, :text, "split")
+    assert_receive {:socket_split, ^pid}, 5_000
+    _ = :sys.get_state(pid)
+    {:ok, info} = PhoenixWebTransport.session_info(pid)
+    assert info.parked_bytes > 0
+    assert MemoryBudget.used(budget) == info.parked_bytes
+
+    ref = Process.monitor(pid)
+    send(pid, :socket_drain)
+    assert_receive {:socket_terminate, :closed}, 5_000
+    assert_receive {:DOWN, ^ref, :process, ^pid, :normal}, 5_000
+    assert MemoryBudget.used(budget) == 0
+  end
+
+  @tag :tmp_dir
+  test "MemoryBudget releases victim and evicted bytes on :reset_lane and :drop_oldest", %{
+    tmp_dir: dir
+  } do
+    budget = MemoryBudget.new(100_000)
+
+    # 1) :reset_lane victim eviction + retry keeps budget equal to remaining parked bytes.
+    %{client: client1, sid: sid1, session_pid: pid1} =
+      start_wt_session(dir,
+        listener_opts: [
+          memory_budget: budget,
+          max_lanes: 16,
+          max_lane_bytes: 10_000,
+          max_parked_bytes: 12_000,
+          soft_send_queue_bytes: 0,
+          overflow: :reset_lane
+        ]
+      )
+
+    send_client_frames(client1, sid1, [{:text, "bulk:1:8000"}, {:text, "bulk:2:8000"}])
+    assert_receive {:socket_bulk, ^pid1, 1}, 5_000
+    assert_receive {:socket_bulk, ^pid1, 2}, 5_000
+    _ = :sys.get_state(pid1)
+    {:ok, info1} = PhoenixWebTransport.session_info(pid1)
+    assert info1.parked_bytes > 8_000
+    assert info1.parked_bytes < 10_000
+    assert Map.keys(info1.lane_bytes) == [10]
+    assert MemoryBudget.used(budget) == info1.parked_bytes
+
+    ref1 = Process.monitor(pid1)
+    send(pid1, :socket_drain)
+    assert_receive {:DOWN, ^ref1, :process, ^pid1, :normal}, 5_000
+    assert MemoryBudget.used(budget) == 0
+
+    # 2) :drop_oldest drops the older parked frame and releases its bytes.
+    %{client: client2, sid: sid2, session_pid: pid2} =
+      start_wt_session(dir,
+        listener_opts: [
+          memory_budget: budget,
+          max_lanes: 16,
+          max_lane_bytes: 7_000,
+          max_parked_bytes: 64_000,
+          soft_send_queue_bytes: 0,
+          overflow: :drop_oldest
+        ]
+      )
+
+    send_client_frames(client2, sid2, [{:text, "bulk:1:5000"}, {:text, "bulk:1:5000"}])
+    assert_receive {:socket_bulk, ^pid2, 1}, 5_000
+    assert_receive {:socket_bulk, ^pid2, 1}, 5_000
+    _ = :sys.get_state(pid2)
+    {:ok, info2} = PhoenixWebTransport.session_info(pid2)
+    assert info2.parked_bytes > 5_000
+    assert info2.parked_bytes < 6_000
+    assert MemoryBudget.used(budget) == info2.parked_bytes
+
+    ref2 = Process.monitor(pid2)
+    send(pid2, :socket_drain)
+    assert_receive {:DOWN, ^ref2, :process, ^pid2, :normal}, 5_000
+    assert MemoryBudget.used(budget) == 0
+  end
+
+  @tag :tmp_dir
+  test "closes session with 1013 when MemoryBudget is exhausted and leaks 0 bytes", %{
+    tmp_dir: dir
+  } do
+    tight_budget = MemoryBudget.new(2_000)
+
+    %{client: client, sid: sid, session_pid: pid} =
+      start_wt_session(dir,
+        listener_opts: [memory_budget: tight_budget, max_outbound_frame_bytes: 64_000]
+      )
+
+    ref = Process.monitor(pid)
+    send_client_frame(client, sid, :text, "oversized")
+    assert_receive {:socket_terminate, _reason}, 10_000
+    {capsules, _fin} = collect_connect_capsules(client, sid, <<>>, [], 10_000)
+    assert [{0x2843, <<1013::32, "server send budget exhausted">>}] = capsules
+    assert_receive {:DOWN, ^ref, :process, ^pid, :normal}, 5_000
+    assert MemoryBudget.used(tight_budget) == 0
   end
 
   @tag :tmp_dir
@@ -353,7 +518,10 @@ defmodule PhoenixWebTransport.QuicIntegrationTest do
 
     {:ok, listener} =
       start_supervised(
-        {Listener, Keyword.merge(base_listener_opts, Keyword.get(opts, :listener_opts, []))}
+        Supervisor.child_spec(
+          {Listener, Keyword.merge(base_listener_opts, Keyword.get(opts, :listener_opts, []))},
+          id: listener_name
+        )
       )
 
     port = Listener.port(listener)
@@ -404,6 +572,10 @@ defmodule PhoenixWebTransport.QuicIntegrationTest do
   end
 
   defp send_client_frame(client, sid, type, payload) do
+    send_client_frames(client, sid, [{type, payload}])
+  end
+
+  defp send_client_frames(client, sid, frames) do
     {:ok, bidi_sid} = :quic_h3.open_bidi_stream(client, 0x41)
     qc = :quic_h3.get_quic_conn(client)
 
@@ -411,7 +583,7 @@ defmodule PhoenixWebTransport.QuicIntegrationTest do
       IO.iodata_to_binary([
         :quic_varint.encode(0x41),
         :quic_varint.encode(sid),
-        Frame.encode(type, payload)
+        Enum.map(frames, fn {type, payload} -> Frame.encode(type, payload) end)
       ])
 
     :ok = :quic.send_data(qc, bidi_sid, client_payload, false)

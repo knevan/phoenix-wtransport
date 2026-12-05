@@ -44,12 +44,12 @@ isolates slow consumers, handles cross-lane ordering, and exposes fine-grained Q
      `PhoenixWebTransport.MemoryBudget` caps outbound parked bytes across *all* sessions on a
      listener (`max_total_parked_bytes`, default 256 MiB) so N stalled connections cannot
      multiply the per-session cap by N.
-  7. **Causal barrier for mixed `push_event` / teardown diffs**: only when a diff splits
+  8. **Causal barrier for mixed `push_event` / teardown diffs**: only when a diff splits
      across `> 1` lanes *and* lane `0` carries dependent payload (`e` events or root/component
      removals), attach a lightweight `{lane, seq}` barrier on that lane `0` frame so the
      browser waits (bounded by a 250 ms safety timeout) until companion deltas land. Pure
      component deltas carry zero barrier overhead.
-  8. **Opt-in RFC 9297 Datagrams & Runtime Controls**: allow unreliable datagrams for
+  9. **Opt-in RFC 9297 Datagrams & Runtime Controls**: allow unreliable datagrams for
      ephemeral messages fitting `max_datagram_size` (falling back to streams otherwise), and
      expose `session_info/1`, `path_stats/1`, `set_congestion_control/2`, and opt-in
      `set_stream_deadline/4` (never armed by default per frame since each deadline arms a
@@ -133,6 +133,37 @@ isolates slow consumers, handles cross-lane ordering, and exposes fine-grained Q
     concurrent reservations never exceeding the ceiling), `lane_scheduler_test.exs` for the
     per-frame cap and `frames_remaining/2`, and `quic_integration_test.exs` proving a real
     `erlang_quic` session closes with a `1009` capsule on an oversized outbound frame.
+
+- **2026-12-05 — Idle-lane global room, CAS budget release, and exact `MemoryBudget` parity**:
+  - *What broke in follow-up review*:
+    1. `LaneScheduler.enqueue/4` required `scheduler.parked_bytes == 0` for idle-lane
+       oversized admission, so any unrelated parked byte on another lane (e.g., pulse or
+       control lane `0` in the demo) caused an idle lane's > `max_lane_bytes` diff to be
+       silently dropped via `:reset_lane` even when `max_parked_bytes` still had room; and
+       `handle_overflow(:reset_lane)` dropped the idle incoming slot instead of evicting the
+       heaviest stalled slot when `added_bytes <= max_parked_bytes`.
+    2. `shed_one_frame/5` (`:drop_oldest`) did not decrement `frames_count`.
+    3. `MemoryBudget.release/2` used non-atomic `get` + `put`, allowing lost updates under
+       concurrent `reserve`/`release` calls.
+    4. `Quic.Session` reserved `payload_size` while releasing wire chunk bytes (including
+       frame/stream headers), skipped `reserve_budget` on deferred control and initial header
+       chunks, checked `max_outbound_frame_bytes` *after* encoding/opening a stream (and
+       mismatched payload vs wire size inside `LaneScheduler`), double-reserved or leaked on
+       `maybe_retry_after_victim_reset`, missed releasing `victim_slot` bytes (because
+       `LaneScheduler.enqueue` had already run `drop_slot/2`), missed `:drop_oldest` evicted
+       bytes, and never released remaining `parked_bytes` in `close_session/3` or
+       `terminate/2`.
+  - *Fix*:
+    - `LaneScheduler.enqueue/5` admits idle lanes whenever `parked_bytes + added_bytes <=
+      max_parked_bytes`, accepts `:frame_bytes` so payload cap checks match `Frame.decode/2`,
+      evicts the heaviest victim on idle-lane global overflow when `added_bytes <=
+      max_parked_bytes`, and decrements `frames_count` in `shed_one_frame/5`.
+    - `MemoryBudget.release/2` uses a CAS loop (`:atomics.compare_exchange/4`), and
+      `MemoryBudget.from_limit/1` is shared by `Supervisor` and standalone `Quic.Listener`.
+    - `Quic.Session` checks `max_outbound_frame_bytes` before encoding/opening a stream,
+      reserves and releases exact wire bytes across every path (initial control, deferred
+      control, drain, `:drop_oldest`, `:reset_lane` delta, `send_data` failure, `close_session`,
+      and `terminate`).
 
 - **2026-12-03 — `erlang_quic 3.3.2` IPC, flow-control, and deadline review**:
   - Audited `quic_connection.erl` and `quic_h3_connection.erl`: confirmed `set_stream_priority/4`

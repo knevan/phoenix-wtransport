@@ -67,6 +67,14 @@ defmodule PhoenixWebTransport.LaneSchedulerTest do
     # Frames at or under the cap are still admitted.
     assert {:ok, sched} = LaneScheduler.enqueue(sched, 3, [:binary.copy("x", 1_000)], 3)
     assert LaneScheduler.slot_bytes(sched, 3) == 1_000
+
+    # `:frame_bytes` lets callers check logical payload size separately from framing headers.
+    assert {:ok, sched} =
+             LaneScheduler.enqueue(sched, 4, ["hdr", :binary.copy("x", 1_000)], 3,
+               frame_bytes: 1_000
+             )
+
+    assert LaneScheduler.slot_bytes(sched, 4) == 1_003
   end
 
   test "tracks whole frames remaining so a drained slot reports zero" do
@@ -86,6 +94,18 @@ defmodule PhoenixWebTransport.LaneSchedulerTest do
     assert LaneScheduler.frames_remaining(sched, 5) == 0
   end
 
+  test "drop_oldest decrements frames_remaining accurately" do
+    sched = LaneScheduler.new(max_lane_bytes: 10, max_parked_bytes: 100, overflow: :drop_oldest)
+    {:ok, sched} = LaneScheduler.enqueue(sched, 2, ["aaaa"], 1)
+    {:ok, sched} = LaneScheduler.enqueue(sched, 2, ["bbbb"], 1)
+    assert LaneScheduler.frames_remaining(sched, 2) == 2
+
+    # 8B incoming forces shedding both 4B frames so only the new frame remains.
+    {:ok, sched} = LaneScheduler.enqueue(sched, 2, ["cccccccc"], 1)
+    assert LaneScheduler.frames_remaining(sched, 2) == 1
+    assert LaneScheduler.slot_bytes(sched, 2) == 8
+  end
+
   test "admits an oversized frame on an idle lane instead of silently dropping it" do
     # A single LiveView diff can exceed max_lane_bytes (demo: rows=20000&pad=250
     # is ~40 MB). Frames are indivisible, so dropping it would freeze that
@@ -98,9 +118,26 @@ defmodule PhoenixWebTransport.LaneSchedulerTest do
     assert {:ok, sched} = LaneScheduler.enqueue(sched, 3, [big], 5)
     assert LaneScheduler.slot_bytes(sched, 3) == 1_000
 
+    # Another idle lane still admits > max_lane_bytes while global max_parked_bytes has room.
+    assert {:ok, sched} = LaneScheduler.enqueue(sched, 4, [big], 5)
+    assert LaneScheduler.slot_bytes(sched, 4) == 1_000
+
     # The cap still bounds backlog: a second frame on a busy lane sheds it.
     assert {:overflow, {:reset_lane, 3}, sched} = LaneScheduler.enqueue(sched, 3, [big], 5)
     assert LaneScheduler.slot_bytes(sched, 3) == 0
+  end
+
+  test "idle lane evicts heaviest stalled victim when global cap is hit but frame fits max_parked_bytes" do
+    sched = LaneScheduler.new(max_lane_bytes: 100, max_parked_bytes: 1_500, overflow: :reset_lane)
+    {:ok, sched} = LaneScheduler.enqueue(sched, 9, [:binary.copy("x", 1_000)], 5)
+
+    # Idle slot 1 sends 800B (> max_lane_bytes, <= max_parked_bytes): evict stalled victim 9.
+    assert {:overflow, {:reset_lane, 9}, sched} =
+             LaneScheduler.enqueue(sched, 1, [:binary.copy("y", 800)], 1)
+
+    assert LaneScheduler.slot_bytes(sched, 9) == 0
+    assert {:ok, sched} = LaneScheduler.enqueue(sched, 1, [:binary.copy("y", 800)], 1)
+    assert LaneScheduler.slot_bytes(sched, 1) == 800
   end
 
   test "still sheds an oversized frame when the global cap is already in use" do

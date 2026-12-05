@@ -63,10 +63,9 @@ defmodule PhoenixWebTransport.Supervisor do
     # One ceiling shared by every session on this listener, so N stalled
     # connections cannot multiply the per-session cap by N and OOM the node.
     budget =
-      case Keyword.get(opts, :max_total_parked_bytes, @default_max_total_parked_bytes) do
-        max when is_integer(max) and max > 0 -> MemoryBudget.new(max)
-        _unlimited -> nil
-      end
+      opts
+      |> Keyword.get(:max_total_parked_bytes, @default_max_total_parked_bytes)
+      |> MemoryBudget.from_limit()
 
     {registry, session_sup, listener_name, server_name, drainer_name} = derive_names(name, opts)
 

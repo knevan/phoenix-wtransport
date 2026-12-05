@@ -61,7 +61,7 @@ defmodule PhoenixWebTransport.LaneScheduler do
           idle_reclaim_ms: non_neg_integer(),
           max_parked_bytes: pos_integer(),
           max_lane_bytes: pos_integer(),
-          max_outbound_frame_bytes: pos_integer(),
+          max_outbound_frame_bytes: pos_integer() | :infinity,
           soft_send_queue_bytes: non_neg_integer(),
           overflow: overflow_policy(),
           queues: %{optional(non_neg_integer()) => %SlotQueue{}},
@@ -157,16 +157,22 @@ defmodule PhoenixWebTransport.LaneScheduler do
   @doc """
   Enqueues an encoded frame's binary chunks onto `slot` with `urgency`.
 
+  Options:
+    * `:frame_bytes` - logical frame size checked against `max_outbound_frame_bytes`
+      (defaults to the sum of `chunks`, so callers adding stream/frame headers
+      can still enforce the payload limit consistently).
+
   Returns `{:ok, scheduler}` or `{:overflow, action, scheduler}` where `action`
   is `:close_session`, `{:reset_lane, slot}`, `:dropped_new`, or
   `{:frame_too_large, size, max}` — the last one closes the session instead of
   buffering a single oversized frame whole.
   """
-  @spec enqueue(t(), non_neg_integer(), [binary()], Lanes.urgency()) ::
+  @spec enqueue(t(), non_neg_integer(), [binary()], Lanes.urgency(), keyword()) ::
           {:ok, t()} | {:overflow, overflow_action(), t()}
-  def enqueue(%__MODULE__{} = scheduler, slot, chunks, urgency) when is_list(chunks) do
+  def enqueue(%__MODULE__{} = scheduler, slot, chunks, urgency, opts \\ [])
+      when is_list(chunks) and is_list(opts) do
     added_bytes = iodata_chunk_bytes(chunks)
-    current_slot_bytes = slot_bytes(scheduler, slot)
+    frame_bytes = Keyword.get(opts, :frame_bytes, added_bytes)
 
     cond do
       added_bytes == 0 ->
@@ -175,26 +181,12 @@ defmodule PhoenixWebTransport.LaneScheduler do
       # One indivisible frame bigger than the outbound cap: buffer it whole and
       # one message can pin the session's entire budget. Close loudly instead of
       # shedding silently, which would freeze that component's DOM forever.
-      added_bytes > scheduler.max_outbound_frame_bytes ->
-        {:overflow, {:frame_too_large, added_bytes, scheduler.max_outbound_frame_bytes},
+      frame_bytes > scheduler.max_outbound_frame_bytes ->
+        {:overflow, {:frame_too_large, frame_bytes, scheduler.max_outbound_frame_bytes},
          scheduler}
 
-      within_caps?(scheduler, current_slot_bytes, added_bytes) ->
-        {:ok, do_enqueue(scheduler, slot, chunks, added_bytes, urgency)}
-
-      slot == 0 ->
-        {:overflow, :close_session, scheduler}
-
-      # Frames are indivisible and already materialized by the caller, so the
-      # shedding policies must admit an idle lane's next frame: dropping it would
-      # silently freeze that component's DOM forever, since LiveView diffs are
-      # deltas. `:close_session` still closes loudly, which is not silent loss.
-      scheduler.overflow != :close_session and current_slot_bytes == 0 and
-          scheduler.parked_bytes == 0 ->
-        {:ok, do_enqueue(scheduler, slot, chunks, added_bytes, urgency)}
-
       true ->
-        handle_overflow(scheduler, slot, chunks, added_bytes, urgency)
+        enqueue_within_or_overflow(scheduler, slot, chunks, added_bytes, urgency)
     end
   end
 
@@ -386,6 +378,29 @@ defmodule PhoenixWebTransport.LaneScheduler do
     end)
   end
 
+  defp enqueue_within_or_overflow(scheduler, slot, chunks, added_bytes, urgency) do
+    current_slot_bytes = slot_bytes(scheduler, slot)
+
+    cond do
+      within_caps?(scheduler, current_slot_bytes, added_bytes) ->
+        {:ok, do_enqueue(scheduler, slot, chunks, added_bytes, urgency)}
+
+      slot == 0 ->
+        {:overflow, :close_session, scheduler}
+
+      idle_admits_global?(scheduler, current_slot_bytes, added_bytes) ->
+        {:ok, do_enqueue(scheduler, slot, chunks, added_bytes, urgency)}
+
+      true ->
+        handle_overflow(scheduler, slot, chunks, added_bytes, urgency)
+    end
+  end
+
+  defp idle_admits_global?(scheduler, current_slot_bytes, added_bytes) do
+    scheduler.overflow != :close_session and current_slot_bytes == 0 and
+      scheduler.parked_bytes + added_bytes <= scheduler.max_parked_bytes
+  end
+
   defp within_caps?(scheduler, current_slot_bytes, added_bytes) do
     current_slot_bytes + added_bytes <= scheduler.max_lane_bytes and
       scheduler.parked_bytes + added_bytes <= scheduler.max_parked_bytes
@@ -433,15 +448,22 @@ defmodule PhoenixWebTransport.LaneScheduler do
          added_bytes,
          _urgency
        ) do
-    if slot_bytes(scheduler, slot) + added_bytes > scheduler.max_lane_bytes or
-         slot_bytes(scheduler, slot) > 0 do
-      {:overflow, {:reset_lane, slot}, drop_slot(scheduler, slot)}
-    else
-      # Global parked_bytes hit by other lanes; reset the heaviest component slot.
-      case heaviest_component_slot(scheduler) do
-        nil -> {:overflow, :close_session, scheduler}
-        victim -> {:overflow, {:reset_lane, victim}, drop_slot(scheduler, victim)}
-      end
+    current_slot_bytes = slot_bytes(scheduler, slot)
+
+    cond do
+      current_slot_bytes > 0 ->
+        {:overflow, {:reset_lane, slot}, drop_slot(scheduler, slot)}
+
+      added_bytes <= scheduler.max_parked_bytes ->
+        # Global parked_bytes hit by other lanes; evict the heaviest component
+        # slot so an idle lane's indivisible frame can be retried cleanly.
+        case heaviest_component_slot(scheduler) do
+          nil -> {:overflow, :close_session, scheduler}
+          victim -> {:overflow, {:reset_lane, victim}, drop_slot(scheduler, victim)}
+        end
+
+      true ->
+        {:overflow, {:reset_lane, slot}, drop_slot(scheduler, slot)}
     end
   end
 
@@ -487,7 +509,13 @@ defmodule PhoenixWebTransport.LaneScheduler do
         scheduler
 
       {{:value, {_chunks, frame_bytes, _urg}}, rest_frames} ->
-        next_sq = %{sq | frames: rest_frames, bytes: sq.bytes - frame_bytes}
+        next_sq = %{
+          sq
+          | frames: rest_frames,
+            bytes: sq.bytes - frame_bytes,
+            frames_count: max(0, sq.frames_count - 1)
+        }
+
         next_sched = commit_slot_queue(scheduler, slot, next_sq)
         drop_oldest_frames(next_sched, slot, needed_bytes)
     end

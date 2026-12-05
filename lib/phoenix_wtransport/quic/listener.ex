@@ -27,7 +27,7 @@ defmodule PhoenixWebTransport.Quic.Listener do
 
   require Logger
 
-  alias PhoenixWebTransport.{Cert, Router}
+  alias PhoenixWebTransport.{Cert, MemoryBudget, Router}
   alias PhoenixWebTransport.Quic.Session
 
   @default_port 4433
@@ -73,6 +73,7 @@ defmodule PhoenixWebTransport.Quic.Listener do
     session_opts =
       opts
       |> Keyword.put(:routes, routes)
+      |> maybe_put_memory_budget()
       |> Session.options()
 
     server_opts = build_server_opts(opts, cert_der, chain, key, session_sup, session_opts)
@@ -177,6 +178,19 @@ defmodule PhoenixWebTransport.Quic.Listener do
         %{owner: owner, handler: fn _conn, _sid, _method, _path, _headers -> :ok end}
       end
     }
+  end
+
+  defp maybe_put_memory_budget(opts) do
+    case Keyword.fetch(opts, :memory_budget) do
+      {:ok, _budget} ->
+        opts
+
+      :error ->
+        case Keyword.fetch(opts, :max_total_parked_bytes) do
+          {:ok, limit} -> Keyword.put(opts, :memory_budget, MemoryBudget.from_limit(limit))
+          :error -> opts
+        end
+    end
   end
 
   defp maybe_put_cc_algorithm(map, algo) when algo in [:bbr, :cubic, :newreno],

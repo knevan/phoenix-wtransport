@@ -24,6 +24,11 @@ defmodule PhoenixWebTransport.MemoryBudget do
     {:atomics.new(1, signed: false), max}
   end
 
+  @doc "Builds a budget from a configured limit (`0` or `:infinity` disables)."
+  @spec from_limit(term()) :: t() | nil
+  def from_limit(max) when is_integer(max) and max > 0, do: new(max)
+  def from_limit(_unlimited), do: nil
+
   @doc "Reserves `bytes` against `budget`, returning `:ok` or `:deny`."
   @spec reserve(t() | nil, non_neg_integer()) :: :ok | :deny
   def reserve(nil, _bytes), do: :ok
@@ -47,11 +52,16 @@ defmodule PhoenixWebTransport.MemoryBudget do
   @spec release(t() | nil, non_neg_integer()) :: :ok
   def release(nil, _bytes), do: :ok
 
-  def release({ref, _max}, bytes) when is_integer(bytes) and bytes > 0 do
-    # Clamp at zero: a double release must never wrap an unsigned atomics slot.
+  def release({ref, _max} = budget, bytes) when is_integer(bytes) and bytes > 0 do
+    # Clamp at zero via CAS so concurrent reserve/release calls never drop updates
+    # and an over-release cannot wrap the unsigned atomics slot.
     current = :atomics.get(ref, 1)
-    :atomics.put(ref, 1, max(0, current - bytes))
-    :ok
+    target = max(0, current - bytes)
+
+    case :atomics.compare_exchange(ref, 1, current, target) do
+      :ok -> :ok
+      _actual -> release(budget, bytes)
+    end
   end
 
   def release({_ref, _max}, _bytes), do: :ok
