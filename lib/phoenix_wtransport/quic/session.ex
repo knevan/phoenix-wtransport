@@ -14,7 +14,7 @@ defmodule PhoenixWebTransport.Quic.Session do
 
   require Logger
 
-  alias PhoenixWebTransport.{Frame, Lanes, LaneScheduler, SessionEngine}
+  alias PhoenixWebTransport.{Frame, Lanes, LaneScheduler, MemoryBudget, SessionEngine}
 
   @wt_stream 0x54
   @wt_session_gone 0x170D7B68
@@ -30,6 +30,7 @@ defmodule PhoenixWebTransport.Quic.Session do
             h3_mon: nil,
             engine: nil,
             scheduler: nil,
+            budget: nil,
             session_id: nil,
             stream_headers: %{},
             capsule_buf: <<>>,
@@ -46,7 +47,11 @@ defmodule PhoenixWebTransport.Quic.Session do
             close_sent?: false,
             close_timer: nil
 
-  @doc "Builds the per-session option set from the listener options."
+  @doc """
+  Options accepted by this listener. `:memory_budget` is a
+  `PhoenixWebTransport.MemoryBudget` tuple shared by every session on this
+  listener (see `PhoenixWebTransport.Supervisor`).
+  """
   @spec options(keyword()) :: keyword()
   def options(opts) do
     Keyword.take(opts, [
@@ -66,6 +71,8 @@ defmodule PhoenixWebTransport.Quic.Session do
       :max_client_streams,
       :max_parked_bytes,
       :max_lane_bytes,
+      :max_outbound_frame_bytes,
+      :memory_budget,
       :overflow,
       :bulk_threshold_bytes,
       :soft_send_queue_bytes,
@@ -136,6 +143,7 @@ defmodule PhoenixWebTransport.Quic.Session do
        qc: qc,
        engine: SessionEngine.new(opts),
        scheduler: LaneScheduler.new(opts),
+       budget: Keyword.get(opts, :memory_budget),
        started_at: System.monotonic_time()
      }}
   end
@@ -728,6 +736,60 @@ defmodule PhoenixWebTransport.Quic.Session do
   end
 
   defp enqueue_and_drain(state, lane, target_slot, tier, all_chunks, payload_size, urgency) do
+    # Per-frame cap first, so an oversized frame never touches the shared budget.
+    if payload_size > state.scheduler.max_outbound_frame_bytes do
+      close_frame_too_large(state, target_slot, all_chunks, payload_size)
+    else
+      do_enqueue_and_drain(state, lane, target_slot, tier, all_chunks, payload_size, urgency)
+    end
+  end
+
+  defp close_frame_too_large(state, target_slot, all_chunks, payload_size) do
+    max = state.scheduler.max_outbound_frame_bytes
+
+    :telemetry.execute(
+      [:phoenix_wtransport, :session, :frame_too_large],
+      %{bytes: payload_size, max_bytes: max},
+      %{slot: target_slot}
+    )
+
+    Logger.warning(
+      "webtransport: outbound frame of #{payload_size} bytes exceeds " <>
+        "max_outbound_frame_bytes (#{max}); closing session"
+    )
+
+    _ = all_chunks
+    close_session(state, 1009, "outbound frame too large")
+  end
+
+  defp do_enqueue_and_drain(state, lane, target_slot, tier, all_chunks, payload_size, urgency) do
+    case reserve_budget(state, payload_size) do
+      :deny ->
+        :telemetry.execute(
+          [:phoenix_wtransport, :session, :memory_budget_exceeded],
+          %{bytes: payload_size, used: MemoryBudget.used(state.budget)},
+          %{slot: target_slot}
+        )
+
+        Logger.warning(
+          "webtransport: shared memory budget exhausted " <>
+            "(#{MemoryBudget.used(state.budget)}/#{MemoryBudget.limit(state.budget)} bytes); " <>
+            "closing session instead of queueing #{payload_size} more bytes"
+        )
+
+        close_session(state, 1013, "server send budget exhausted")
+
+      :ok ->
+        enqueue_reserved(state, lane, target_slot, tier, all_chunks, payload_size, urgency)
+    end
+  end
+
+  # Reserve `bytes` against the process-wide budget. `nil` budget always allows.
+  defp reserve_budget(_state, 0), do: :ok
+  defp reserve_budget(%{budget: nil}, _bytes), do: :ok
+  defp reserve_budget(state, bytes), do: MemoryBudget.reserve(state.budget, bytes)
+
+  defp enqueue_reserved(state, lane, target_slot, tier, all_chunks, payload_size, urgency) do
     case LaneScheduler.enqueue(state.scheduler, target_slot, all_chunks, urgency) do
       {:ok, scheduler} ->
         :telemetry.execute(
@@ -753,10 +815,18 @@ defmodule PhoenixWebTransport.Quic.Session do
         drain_slot(state, target_slot, check_watermark?)
 
       {:overflow, :close_session, scheduler} ->
+        MemoryBudget.release(state.budget, payload_size)
         emit_overflow_telemetry(target_slot, all_chunks, scheduler, :close_session)
         close_session(%{state | scheduler: scheduler}, 1008, "send buffer exceeded")
 
+      {:overflow, {:frame_too_large, size, max}, scheduler} ->
+        MemoryBudget.release(state.budget, payload_size)
+        emit_overflow_telemetry(target_slot, all_chunks, scheduler, {:frame_too_large, size, max})
+        close_frame_too_large(%{state | scheduler: scheduler}, target_slot, all_chunks, size)
+
       {:overflow, {:reset_lane, victim_slot}, scheduler} ->
+        # `reset_lane_slot` -> `clear_slot_state` returns the victim's queued bytes
+        # to the shared budget, so do not release them here as well.
         emit_overflow_telemetry(victim_slot, all_chunks, scheduler, :reset_lane)
         next_state = reset_lane_slot(%{state | scheduler: scheduler}, victim_slot)
 
@@ -772,6 +842,7 @@ defmodule PhoenixWebTransport.Quic.Session do
         )
 
       {:overflow, :dropped_new, scheduler} ->
+        MemoryBudget.release(state.budget, payload_size)
         emit_overflow_telemetry(target_slot, all_chunks, scheduler, :drop_oldest)
         %{state | scheduler: scheduler}
     end
@@ -930,6 +1001,10 @@ defmodule PhoenixWebTransport.Quic.Session do
 
         case :quic.send_data(state.qc, stream_id, chunk, false) do
           :ok ->
+            # Bytes are leaving the queue, so the shared budget frees up here.
+            # Releasing per chunk keeps the counter aligned with parked_bytes
+            # without needing to detect frame boundaries.
+            MemoryBudget.release(state.budget, byte_size(chunk))
             do_drain_slot(%{state | scheduler: next_scheduler}, slot, stream_id, true)
 
           {:error, :send_queue_full} ->
@@ -1040,6 +1115,11 @@ defmodule PhoenixWebTransport.Quic.Session do
   end
 
   defp clear_slot_state(state, slot) do
+    # Every lane-drop path funnels through here (overflow reset, stream closed,
+    # stream reset), so this is the one place that must return queued bytes to
+    # the shared budget. Bytes already sent were released chunk by chunk.
+    MemoryBudget.release(state.budget, LaneScheduler.slot_bytes(state.scheduler, slot))
+
     %{
       state
       | lanes: Map.delete(state.lanes, slot),

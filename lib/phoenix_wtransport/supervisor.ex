@@ -21,7 +21,12 @@ defmodule PhoenixWebTransport.Supervisor do
 
   use Supervisor
 
-  alias PhoenixWebTransport.{Backend, Drainer, Router}
+  alias PhoenixWebTransport.{Backend, Drainer, MemoryBudget, Router}
+
+  # Process-wide outbound buffer ceiling across all sessions on this listener.
+  # 256 MiB covers many concurrent heavy LiveViews while keeping a wedged fleet
+  # of clients from pinning the node; 0 or :infinity disables the cap.
+  @default_max_total_parked_bytes 256 * 1024 * 1024
 
   @doc "Starts the WebTransport supervision tree unless `enabled: false`."
   @spec start_link(keyword()) :: Supervisor.on_start()
@@ -55,6 +60,14 @@ defmodule PhoenixWebTransport.Supervisor do
     {:ok, listener_mod} = Backend.resolve(backend)
     routes = Router.compile(opts)
 
+    # One ceiling shared by every session on this listener, so N stalled
+    # connections cannot multiply the per-session cap by N and OOM the node.
+    budget =
+      case Keyword.get(opts, :max_total_parked_bytes, @default_max_total_parked_bytes) do
+        max when is_integer(max) and max > 0 -> MemoryBudget.new(max)
+        _unlimited -> nil
+      end
+
     {registry, session_sup, listener_name, server_name, drainer_name} = derive_names(name, opts)
 
     listener_opts =
@@ -64,6 +77,7 @@ defmodule PhoenixWebTransport.Supervisor do
       |> Keyword.put(:registry, registry)
       |> Keyword.put(:session_supervisor, session_sup)
       |> Keyword.put(:routes, routes)
+      |> Keyword.put(:memory_budget, budget)
 
     drainer_opts = [
       name: drainer_name,

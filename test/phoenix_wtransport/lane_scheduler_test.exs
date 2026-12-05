@@ -53,6 +53,39 @@ defmodule PhoenixWebTransport.LaneSchedulerTest do
     refute LaneScheduler.any_parked?(sched)
   end
 
+  test "rejects a single frame above max_outbound_frame_bytes instead of buffering it whole" do
+    sched =
+      LaneScheduler.new(
+        max_outbound_frame_bytes: 1_000,
+        max_lane_bytes: 10_000,
+        max_parked_bytes: 100_000
+      )
+
+    assert {:overflow, {:frame_too_large, 2_000, 1_000}, _} =
+             LaneScheduler.enqueue(sched, 3, [:binary.copy("x", 2_000)], 3)
+
+    # Frames at or under the cap are still admitted.
+    assert {:ok, sched} = LaneScheduler.enqueue(sched, 3, [:binary.copy("x", 1_000)], 3)
+    assert LaneScheduler.slot_bytes(sched, 3) == 1_000
+  end
+
+  test "tracks whole frames remaining so a drained slot reports zero" do
+    sched = LaneScheduler.new(max_lane_bytes: 10_000, max_parked_bytes: 100_000)
+    assert LaneScheduler.frames_remaining(sched, 5) == 0
+
+    {:ok, sched} = LaneScheduler.enqueue(sched, 5, ["aa", "bb"], 3)
+    {:ok, sched} = LaneScheduler.enqueue(sched, 5, ["cc"], 3)
+    assert LaneScheduler.frames_remaining(sched, 5) == 2
+
+    {:ok, "aa", _, sched} = LaneScheduler.pop_chunk(sched, 5)
+    {:ok, "bb", _, sched} = LaneScheduler.pop_chunk(sched, 5)
+    # First frame fully sent, the second is still a queued whole frame.
+    assert LaneScheduler.frames_remaining(sched, 5) == 1
+
+    {:ok, "cc", _, sched} = LaneScheduler.pop_chunk(sched, 5)
+    assert LaneScheduler.frames_remaining(sched, 5) == 0
+  end
+
   test "admits an oversized frame on an idle lane instead of silently dropping it" do
     # A single LiveView diff can exceed max_lane_bytes (demo: rows=20000&pad=250
     # is ~40 MB). Frames are indivisible, so dropping it would freeze that

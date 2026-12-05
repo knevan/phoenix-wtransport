@@ -39,6 +39,11 @@ isolates slow consumers, handles cross-lane ordering, and exposes fine-grained Q
      per-component order is never violated.
   6. **Bounded `Frame.decode/2` & inbound limits**: enforce `max_frame_size` (default
      `16_777_216` bytes), `max_in_buf_bytes`, and `max_client_streams` before buffering.
+  7. **Bounded outbound frame size & process-wide memory budget**: `max_outbound_frame_bytes`
+     (default `16_777_216`) closes a session that tries to emit one oversized frame, and
+     `PhoenixWebTransport.MemoryBudget` caps outbound parked bytes across *all* sessions on a
+     listener (`max_total_parked_bytes`, default 256 MiB) so N stalled connections cannot
+     multiply the per-session cap by N.
   7. **Causal barrier for mixed `push_event` / teardown diffs**: only when a diff splits
      across `> 1` lanes *and* lane `0` carries dependent payload (`e` events or root/component
      removals), attach a lightweight `{lane, seq}` barrier on that lane `0` frame so the
@@ -96,6 +101,38 @@ isolates slow consumers, handles cross-lane ordering, and exposes fine-grained Q
     still-shed-when-busy case, plus a real `erlang_quic` round-trip in
     `quic_integration_test.exs` proving a 200 KB component diff on a 1 KiB `max_lane_bytes`
     lane arrives intact.
+
+- **2026-12-04 — C: per-frame outbound cap + process-wide shared budget**:
+  - *Why*: the idle-lane admission above fixed silent loss, but it also meant a single huge
+    frame is now *retained* instead of dropped, and **nothing bounded the aggregate**: the
+    per-session `max_parked_bytes` (64 MiB) multiplied by N stalled sessions (100 wedged
+    connections could pin 6.4 GB and OOM the node). Measured with `:erlang.memory(:binary)`:
+    one 40 MB diff pins ~40 MB (chunking slices the frame via `sub-binary`, so no 2x copy),
+    and 5 stalled sessions each queued 38 MB — all alive simultaneously, with no total limit.
+  - *Chosen `A`: per-frame cap* — `max_outbound_frame_bytes` (default `16_777_216`, mirroring
+    `Frame.default_max_frame_size/0` on the inbound side). A frame above it closes the session
+    with `1009` + `[:phoenix_wtransport, :session, :frame_too_large]` telemetry. Rationale: one
+    message must not be able to consume the session's whole budget. Rejected silently dropping
+    it (that was the original bug) and rejected buffering it whole (that is the OOM vector).
+  - *Chosen `B`: shared budget* — `PhoenixWebTransport.MemoryBudget` is one `:atomics` counter
+    per listener, ceiling `max_total_parked_bytes` (default 256 MiB, `0`/`:infinity` disables).
+    Sessions reserve on enqueue and release per chunk as bytes leave the queue, so the counter
+    tracks live parked bytes without a GenServer round-trip in the send path. Denial closes
+    that session with `1013` ("Try Again Later") + `:memory_budget_exceeded` telemetry rather
+    than growing the node.
+  - *Release points*: sent chunks release in `do_drain_slot/4`; every lane-drop path
+    (`:reset_lane`, stream closed, stream reset) funnels through `clear_slot_state/2`, which
+    returns that slot's remaining bytes. An over-release clamps at zero so the unsigned atomics
+    slot can never wrap.
+  - *Trade-off*: a LiveView diff above 16 MiB now **disconnects** instead of being delivered.
+    That is deliberate — it is visible and recoverable, unlike the previous silent freeze —
+    but apps legitimately pushing diffs that large must raise `max_outbound_frame_bytes`.
+  - *Known residual*: the budget is per-listener, not per-node; two listeners each get their
+    own 256 MiB. Multi-listener deployments should size accordingly.
+  - *Guards*: `memory_budget_test.exs` (reserve/deny/release, over-release clamp, nil=unlimited,
+    concurrent reservations never exceeding the ceiling), `lane_scheduler_test.exs` for the
+    per-frame cap and `frames_remaining/2`, and `quic_integration_test.exs` proving a real
+    `erlang_quic` session closes with a `1009` capsule on an oversized outbound frame.
 
 - **2026-12-03 — `erlang_quic 3.3.2` IPC, flow-control, and deadline review**:
   - Audited `quic_connection.erl` and `quic_h3_connection.erl`: confirmed `set_stream_priority/4`

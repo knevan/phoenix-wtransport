@@ -20,6 +20,10 @@ defmodule PhoenixWebTransport.LaneScheduler do
   @default_idle_reclaim_ms 10_000
   @default_max_parked_bytes 64 * 1024 * 1024
   @default_max_lane_bytes 8 * 1024 * 1024
+  # Mirrors `Frame.default_max_frame_size/0` for the outbound direction: a single
+  # LiveView diff larger than this closes the session loudly instead of being
+  # buffered whole, which caps one frame's contribution to session memory.
+  @default_max_outbound_frame_bytes 16_777_216
   @default_soft_send_queue_bytes 4 * 1024 * 1024
 
   defmodule SlotQueue do
@@ -27,7 +31,8 @@ defmodule PhoenixWebTransport.LaneScheduler do
     defstruct partial_head: [],
               frames: :queue.new(),
               bytes: 0,
-              urgency: 1
+              urgency: 1,
+              frames_count: 0
   end
 
   defstruct max_lanes: @default_max_lanes,
@@ -35,6 +40,7 @@ defmodule PhoenixWebTransport.LaneScheduler do
             idle_reclaim_ms: @default_idle_reclaim_ms,
             max_parked_bytes: @default_max_parked_bytes,
             max_lane_bytes: @default_max_lane_bytes,
+            max_outbound_frame_bytes: @default_max_outbound_frame_bytes,
             soft_send_queue_bytes: @default_soft_send_queue_bytes,
             overflow: :reset_lane,
             queues: %{},
@@ -43,7 +49,11 @@ defmodule PhoenixWebTransport.LaneScheduler do
 
   @type tier :: :control | :small | :bulk
   @type overflow_policy :: :reset_lane | :drop_oldest | :close_session
-  @type overflow_action :: :close_session | {:reset_lane, non_neg_integer()} | :dropped_new
+  @type overflow_action ::
+          :close_session
+          | {:reset_lane, non_neg_integer()}
+          | :dropped_new
+          | {:frame_too_large, non_neg_integer(), non_neg_integer()}
 
   @type t :: %__MODULE__{
           max_lanes: pos_integer(),
@@ -51,6 +61,7 @@ defmodule PhoenixWebTransport.LaneScheduler do
           idle_reclaim_ms: non_neg_integer(),
           max_parked_bytes: pos_integer(),
           max_lane_bytes: pos_integer(),
+          max_outbound_frame_bytes: pos_integer(),
           soft_send_queue_bytes: non_neg_integer(),
           overflow: overflow_policy(),
           queues: %{optional(non_neg_integer()) => %SlotQueue{}},
@@ -70,6 +81,10 @@ defmodule PhoenixWebTransport.LaneScheduler do
     max_lanes = Keyword.get(opts, :max_lanes, @default_max_lanes)
     max_parked = Keyword.get(opts, :max_parked_bytes, @default_max_parked_bytes)
     max_lane = Keyword.get(opts, :max_lane_bytes, @default_max_lane_bytes)
+
+    max_outbound_frame =
+      Keyword.get(opts, :max_outbound_frame_bytes, @default_max_outbound_frame_bytes)
+
     overflow = validate_overflow(Keyword.get(opts, :overflow, :reset_lane))
 
     %__MODULE__{
@@ -79,6 +94,7 @@ defmodule PhoenixWebTransport.LaneScheduler do
       idle_reclaim_ms: Keyword.get(opts, :idle_reclaim_ms, @default_idle_reclaim_ms),
       max_parked_bytes: max_parked,
       max_lane_bytes: min(max_lane, max_parked),
+      max_outbound_frame_bytes: max_outbound_frame,
       soft_send_queue_bytes:
         Keyword.get(opts, :soft_send_queue_bytes, @default_soft_send_queue_bytes),
       overflow: overflow
@@ -142,7 +158,9 @@ defmodule PhoenixWebTransport.LaneScheduler do
   Enqueues an encoded frame's binary chunks onto `slot` with `urgency`.
 
   Returns `{:ok, scheduler}` or `{:overflow, action, scheduler}` where `action`
-  is `:close_session`, `{:reset_lane, slot}`, or `:dropped_new`.
+  is `:close_session`, `{:reset_lane, slot}`, `:dropped_new`, or
+  `{:frame_too_large, size, max}` — the last one closes the session instead of
+  buffering a single oversized frame whole.
   """
   @spec enqueue(t(), non_neg_integer(), [binary()], Lanes.urgency()) ::
           {:ok, t()} | {:overflow, overflow_action(), t()}
@@ -153,6 +171,13 @@ defmodule PhoenixWebTransport.LaneScheduler do
     cond do
       added_bytes == 0 ->
         {:ok, scheduler}
+
+      # One indivisible frame bigger than the outbound cap: buffer it whole and
+      # one message can pin the session's entire budget. Close loudly instead of
+      # shedding silently, which would freeze that component's DOM forever.
+      added_bytes > scheduler.max_outbound_frame_bytes ->
+        {:overflow, {:frame_too_large, added_bytes, scheduler.max_outbound_frame_bytes},
+         scheduler}
 
       within_caps?(scheduler, current_slot_bytes, added_bytes) ->
         {:ok, do_enqueue(scheduler, slot, chunks, added_bytes, urgency)}
@@ -199,11 +224,24 @@ defmodule PhoenixWebTransport.LaneScheduler do
               | partial_head: rest,
                 frames: rest_frames,
                 bytes: sq.bytes - byte_size(chunk),
-                urgency: urgency
+                urgency: urgency,
+                frames_count: max(0, sq.frames_count - 1)
             }
 
             {:ok, chunk, urgency, commit_slot_queue(scheduler, slot, next_sq)}
         end
+    end
+  end
+
+  @doc """
+  Returns how many whole frames `slot` still holds. An in-flight `partial_head`
+  frame is not counted, so `0` means every frame in this slot is fully sent.
+  """
+  @spec frames_remaining(t(), non_neg_integer()) :: non_neg_integer()
+  def frames_remaining(%__MODULE__{queues: queues}, slot) do
+    case Map.get(queues, slot) do
+      nil -> 0
+      %SlotQueue{frames_count: count} -> count
     end
   end
 
@@ -367,7 +405,8 @@ defmodule PhoenixWebTransport.LaneScheduler do
       sq
       | frames: :queue.in({chunks, added_bytes, urgency}, sq.frames),
         bytes: sq.bytes + added_bytes,
-        urgency: next_urgency
+        urgency: next_urgency,
+        frames_count: sq.frames_count + 1
     }
 
     %{

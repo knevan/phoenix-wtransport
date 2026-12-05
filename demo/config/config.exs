@@ -34,6 +34,12 @@ config :wt_demo, PhoenixWebTransport,
     Enum.map(["localhost", "127.0.0.1"], &"http://#{&1}:#{System.get_env("PORT") || "4000"}"),
   max_lanes: 16,
   overflow: :reset_lane,
+  # The demo's own large-payload mode (rows=20000&pad=250 pushes ~40 MB diffs)
+  # deliberately exceeds the library defaults: a frame above
+  # max_outbound_frame_bytes closes the session with 1009, and the shared budget
+  # caps the aggregate across tabs. Raised here so the demo stays usable.
+  max_outbound_frame_bytes: 64 * 1024 * 1024,
+  max_total_parked_bytes: 256 * 1024 * 1024,
   # Optional on Linux (OTP 27+): WT_SOCKET_BACKEND=socket enables OTP socket NIF GRO/GSO
   socket_backend: if(System.get_env("WT_SOCKET_BACKEND") == "socket", do: :socket, else: :gen_udp)
 

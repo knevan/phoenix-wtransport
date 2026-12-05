@@ -35,6 +35,21 @@ defmodule PhoenixWebTransport.QuicIntegrationTest do
       {:reply, :ok, {:binary, container}, state}
     end
 
+    def handle_in({"oversized", opcode: :text}, state) do
+      # Larger than any sane max_outbound_frame_bytes: the session must close
+      # loudly rather than buffer the whole frame.
+      msg = %Phoenix.Socket.Message{
+        topic: "lv:phx-1",
+        event: "diff",
+        payload: %{c: %{1 => %{0 => :binary.copy("x", 5_000)}}},
+        join_ref: "1",
+        ref: nil
+      }
+
+      {:socket_push, :binary, container} = LaneSerializer.encode!(msg)
+      {:reply, :ok, {:binary, container}, state}
+    end
+
     def handle_in({"split", opcode: :text}, state) do
       msg = %Phoenix.Socket.Message{
         topic: "lv:phx-1",
@@ -160,6 +175,25 @@ defmodule PhoenixWebTransport.QuicIntegrationTest do
     received = collect_lane_frames(client, sid, %{}, 15_000, %{9 => 1})
     assert [{:text, text}] = received[9]
     assert byte_size(text) > 200_000
+  end
+
+  @tag :tmp_dir
+  test "closes the session when one outbound frame exceeds max_outbound_frame_bytes", %{
+    tmp_dir: dir
+  } do
+    # Per-frame cap: buffer nothing oversized. The session must close loudly
+    # (not shed silently, which froze the component's DOM).
+    %{client: client, sid: sid} =
+      start_wt_session(dir, listener_opts: [max_outbound_frame_bytes: 1_000])
+
+    send_client_frame(client, sid, :text, "oversized")
+
+    assert_receive {:socket_terminate, _reason}, 10_000
+
+    # The close capsule is the observable contract; the process then exits after
+    # its 150 ms close-grace window.
+    {capsules, _fin} = collect_connect_capsules(client, sid, <<>>, [], 10_000)
+    assert [{0x2843, <<1009::32, "outbound frame too large">>}] = capsules
   end
 
   @tag :tmp_dir

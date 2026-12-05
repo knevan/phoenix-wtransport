@@ -1,0 +1,73 @@
+defmodule PhoenixWebTransport.MemoryBudget do
+  @moduledoc """
+  Process-wide cap on outbound parked bytes shared by every WebTransport session.
+
+  Per-session caps (`max_parked_bytes`, default 64 MiB) bound one connection, but
+  nothing stopped N stalled sessions from multiplying that bound by N: 100 wedged
+  sessions could pin 6.4 GB of reference-counted binaries and OOM the node. This
+  budget is the shared ceiling for the whole VM.
+
+  Reservations use a single `:atomics` slot so the per-frame send path stays
+  lock-free (no GenServer round-trip in the hot loop). A reservation is taken when
+  a frame is enqueued and released as its bytes leave the queue, so the counter
+  always reflects live parked bytes.
+
+  `nil` is accepted everywhere as "no shared budget configured", which keeps a
+  standalone listener (tests, one-off scripts) working unchanged.
+  """
+
+  @type t :: {reference(), pos_integer()}
+
+  @doc "Creates a budget ceiling in bytes."
+  @spec new(pos_integer()) :: t()
+  def new(max) when is_integer(max) and max > 0 do
+    {:atomics.new(1, signed: false), max}
+  end
+
+  @doc "Reserves `bytes` against `budget`, returning `:ok` or `:deny`."
+  @spec reserve(t() | nil, non_neg_integer()) :: :ok | :deny
+  def reserve(nil, _bytes), do: :ok
+
+  def reserve({_ref, _max} = budget, 0), do: reserve_zero(budget)
+
+  def reserve({ref, max}, bytes) when is_integer(bytes) and bytes > 0 do
+    case :atomics.get(ref, 1) do
+      current when current + bytes > max ->
+        :deny
+
+      current ->
+        case :atomics.compare_exchange(ref, 1, current, current + bytes) do
+          :ok -> :ok
+          _actual -> reserve({ref, max}, bytes)
+        end
+    end
+  end
+
+  @doc "Releases `bytes` previously reserved against `budget`."
+  @spec release(t() | nil, non_neg_integer()) :: :ok
+  def release(nil, _bytes), do: :ok
+
+  def release({ref, _max}, bytes) when is_integer(bytes) and bytes > 0 do
+    # Clamp at zero: a double release must never wrap an unsigned atomics slot.
+    current = :atomics.get(ref, 1)
+    :atomics.put(ref, 1, max(0, current - bytes))
+    :ok
+  end
+
+  def release({_ref, _max}, _bytes), do: :ok
+
+  @doc "Returns the reserved bytes, or `0` when no budget is configured."
+  @spec used(t() | nil) :: non_neg_integer()
+  def used(nil), do: 0
+  def used({ref, _max}), do: :atomics.get(ref, 1)
+
+  @doc "Returns the configured ceiling in bytes, or `:infinity`."
+  @spec limit(t() | nil) :: pos_integer() | :infinity
+  def limit(nil), do: :infinity
+  def limit({_ref, max}), do: max
+
+  defp reserve_zero({ref, _max}) do
+    _ = :atomics.get(ref, 1)
+    :ok
+  end
+end
