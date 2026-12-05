@@ -1,0 +1,239 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    name: Test Linux - Elixir ${{ matrix.elixir }} / OTP ${{ matrix.otp }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - elixir: 1.18.x
+            otp: 27.x
+          - elixir: 1.18.x
+            otp: 28.x
+          - elixir: 1.19.x
+            otp: 27.x
+          - elixir: 1.19.x
+            otp: 28.x
+          - elixir: 1.20.x
+            otp: 27.x
+          - elixir: 1.20.x
+            otp: 28.x
+          - elixir: 1.20.x
+            otp: 29.x
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: ${{ matrix.otp }}
+          elixir-version: ${{ matrix.elixir }}
+
+      - name: Install Hex and Rebar
+        run: |
+          mix local.hex --force
+          mix local.rebar --force
+
+      - name: Cache dependencies
+        id: mix-cache
+        uses: actions/cache@v5
+        with:
+          path: |
+            deps
+            _build
+          key: ${{ runner.os }}-test-${{ matrix.otp }}-${{ matrix.elixir }}-${{ hashFiles('mix.lock', 'mix.exs') }}
+
+      - name: Install dependencies
+        if: steps.mix-cache.outputs.cache-hit != 'true'
+        run: mix deps.get
+
+      - name: Compile
+        run: mix compile --warnings-as-errors
+
+      - name: Run tests
+        run: mix test --trace
+
+  cross-platform:
+    runs-on: ${{ matrix.os }}
+    name: Test ${{ matrix.os }} - Elixir ${{ matrix.elixir }} / OTP ${{ matrix.otp }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            elixir: 1.18.x
+            otp: 27.x
+          - os: macos-latest
+            elixir: 1.20.x
+            otp: 29.x
+          - os: windows-latest
+            elixir: 1.18.x
+            otp: 27.x
+          - os: windows-latest
+            elixir: 1.20.x
+            otp: 29.x
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: ${{ matrix.otp }}
+          elixir-version: ${{ matrix.elixir }}
+
+      - name: Install Hex and Rebar
+        run: |
+          mix local.hex --force
+          mix local.rebar --force
+
+      - name: Cache dependencies
+        id: mix-cache
+        uses: actions/cache@v5
+        with:
+          path: |
+            deps
+            _build
+          key: ${{ runner.os }}-test-${{ matrix.otp }}-${{ matrix.elixir }}-${{ hashFiles('mix.lock', 'mix.exs') }}
+
+      - name: Install dependencies
+        if: steps.mix-cache.outputs.cache-hit != 'true'
+        run: mix deps.get
+
+      - name: Compile
+        run: mix compile --warnings-as-errors
+
+      - name: Run tests
+        run: mix test --trace
+
+  js:
+    runs-on: ubuntu-24.04
+    name: Test JS Client
+    timeout-minutes: 10
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run JS tests
+        run: node --test test/js/phoenix_wtransport.test.mjs
+
+  lint:
+    runs-on: ubuntu-24.04
+    name: Lint, Docs & Hex Package
+    timeout-minutes: 15
+    strategy:
+      matrix:
+        include:
+          - elixir: 1.20.x
+            otp: 29.x
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: ${{ matrix.otp }}
+          elixir-version: ${{ matrix.elixir }}
+
+      - name: Install Hex and Rebar
+        run: |
+          mix local.hex --force
+          mix local.rebar --force
+
+      - name: Cache dependencies
+        id: mix-cache
+        uses: actions/cache@v5
+        with:
+          path: |
+            deps
+            _build
+          key: ${{ runner.os }}-lint-${{ matrix.otp }}-${{ matrix.elixir }}-${{ hashFiles('mix.lock', 'mix.exs') }}
+
+      - name: Install dependencies
+        if: steps.mix-cache.outputs.cache-hit != 'true'
+        run: mix deps.get
+
+      - name: Compile with warnings as errors
+        run: mix compile --warnings-as-errors
+
+      - name: Check formatting
+        run: mix format --check-formatted
+
+      - name: Run Credo
+        run: mix credo --all --strict
+
+      - name: Build docs
+        run: mix docs
+
+      - name: Build Hex package
+        run: mix hex.build
+
+  demo:
+    runs-on: ubuntu-24.04
+    name: Test Demo App
+    timeout-minutes: 15
+    strategy:
+      matrix:
+        include:
+          - elixir: 1.20.x
+            otp: 29.x
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: ${{ matrix.otp }}
+          elixir-version: ${{ matrix.elixir }}
+
+      - name: Install Hex and Rebar
+        run: |
+          mix local.hex --force
+          mix local.rebar --force
+
+      - name: Cache dependencies
+        id: mix-cache
+        uses: actions/cache@v5
+        with:
+          path: |
+            deps
+            _build
+          key: ${{ runner.os }}-demo-${{ matrix.otp }}-${{ matrix.elixir }}-${{ hashFiles('mix.lock', 'mix.exs', 'demo/mix.exs') }}
+
+      - name: Install demo dependencies
+        if: steps.mix-cache.outputs.cache-hit != 'true'
+        working-directory: demo
+        run: mix deps.get
+
+      - name: Compile demo
+        working-directory: demo
+        run: mix compile --warnings-as-errors
+
+      - name: Check demo formatting
+        working-directory: demo
+        run: mix format --check-formatted
+
+      - name: Run demo tests
+        working-directory: demo
+        run: mix test --trace

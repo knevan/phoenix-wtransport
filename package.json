@@ -2,12 +2,12 @@
   "name": "phoenix_wtransport",
   "version": "0.1.0",
   "description": "WebTransport transport class for phoenix.js and Phoenix LiveView",
-  "license": "MIT",
+  "license": "Apache-2.0",
   "main": "./assets/js/phoenix_wtransport.js",
   "module": "./assets/js/phoenix_wtransport.js",
   "repository": {
     "type": "git",
-    "url": "git://github.com/jfreeze/phoenix_wtransport.git"
+    "url": "https://github.com/knevan/phoenix-wtransport.git"
   },
   "files": ["assets/js/phoenix_wtransport.js"]
 }

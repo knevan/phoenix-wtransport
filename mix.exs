@@ -2,7 +2,7 @@ defmodule PhoenixWebTransport.MixProject do
   use Mix.Project
 
   @version "0.1.0"
-  @source_url "https://github.com/jfreeze/phoenix_wtransport"
+  @source_url "https://github.com/knevan/phoenix-wtransport"
 
   def project do
     [
@@ -17,7 +17,7 @@ defmodule PhoenixWebTransport.MixProject do
           "one QUIC stream per component, shortest-message-first scheduling, " <>
           "built purely in Erlang on erlang_quic.",
       package: package(),
-      docs: [main: "readme", extras: ["README.md", "docs/SPEC.md"]],
+      docs: [main: "readme", extras: ["README.md", "docs/SPEC.md", "LICENSE"]],
       source_url: @source_url
     ]
   end
@@ -51,7 +51,7 @@ defmodule PhoenixWebTransport.MixProject do
 
   defp package do
     [
-      licenses: ["MIT"],
+      licenses: ["Apache-2.0"],
       links: %{"GitHub" => @source_url},
       files: ~w(lib assets/js package.json mix.exs README.md LICENSE docs)
     ]

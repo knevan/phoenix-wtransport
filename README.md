@@ -1,222 +1,236 @@
 # phoenix_wtransport
 
-WebTransport (HTTP/3 over QUIC) as a transport for Phoenix sockets and
-LiveView, with **one QUIC stream per LiveView component** and
-**shortest-message-first scheduling**, so a small update is never stuck
-behind a large one.
+WebTransport (HTTP/3 over QUIC) transport for Phoenix sockets and LiveView,
+with **one QUIC stream per LiveView component**, **shortest-message-first
+scheduling**, **Phoenix WebSocket coexistence without upstream patches**, and
+**automatic browser fallback (`WebTransport -> WebSocket -> LongPoll`)**.
 
-**Status: working prototype, not a release.** Verified end to end in Chrome
-153 against a local server. Not yet run over a real network or from a phone.
-See [Status](#status) before depending on it.
+Built purely in Erlang/Elixir on top of
+[`erlang_quic`](https://github.com/benoitc/erlang_quic) (`:quic ~> 3.3.2`)
+with zero native C/Rust build dependencies.
 
 ## Why
 
-A LiveView pushes every diff down one WebSocket, which is one ordered TCP
-stream. A 50-byte counter update queued behind a 300 KB table diff waits for
-every byte of the table, and one lost packet stalls everything behind it.
-That head-of-line blocking is the reason a flash message or a form validation
-feels sluggish while something big is streaming in, and it is worst on
-mobile, where loss is bursty and round trips are long.
+A LiveView pushes every diff down one WebSocket (a single ordered TCP stream).
+A 50-byte counter or flash update queued behind a 300 KB table diff waits for
+every byte of the table, and a single lost packet stalls everything behind it.
 
-QUIC gives a connection many independent ordered streams, and WebTransport
-hands those streams to the browser. LiveView's own diff format already
-splits cleanly by component, so this library puts each component's deltas on
-its own stream and tells the QUIC sender to favour small frames. The client
-reassembles frames from every stream into the same `phoenix.js` socket, and
-nothing in Phoenix, LiveView or `phoenix.js` is patched.
+QUIC provides independent ordered streams over one connection, and
+WebTransport exposes those streams to the browser. Because LiveView diffs
+already separate per-component updates, `phoenix_wtransport` places independent
+component deltas on separate unidirectional QUIC streams and prioritizes small
+frames ahead of large ones. The browser transport reassembles frames back into
+the standard `phoenix.js` socket contract, without patching `phoenix`,
+`phoenix_live_view`, or `phoenix.js`.
 
-Beyond the split, QUIC brings things a mobile LiveView wants anyway:
-per-stream loss recovery, one-round-trip handshakes, and potentially
-connection migration across a Wi-Fi to cellular switch.
+## Features
+
+- **Per-component QUIC lanes (`PhoenixWebTransport.LaneSerializer`)**: splits
+  component deltas (without statics `s`) onto dedicated lanes while keeping
+  control frames, root diffs, new/reset components, replies, joins, and
+  heartbeats on lane `0`.
+- **3-tier lane isolation & shortest-first scheduling (`PhoenixWebTransport.LaneScheduler`)**:
+  isolates control (`0`), small interactive components (`< 4 KiB` EMA), and bulk
+  components across bounded stream slots with O(1) `:queue` buffering, RFC 9218
+  stream urgency, congestion-aware watermark pacing, per-lane/session/listener
+  memory bounds (`PhoenixWebTransport.MemoryBudget`), and lightweight causal
+  barriers for mixed `push_event` / teardown diffs.
+- **Zero-patch Phoenix coexistence (`PhoenixWebTransport.Supervisor` & `Router`)**:
+  runs beside Bandit or Cowboy, auto-discovers `Endpoint.__sockets__/0` (plus
+  explicit `:sockets` overrides), and mirrors `Phoenix.Socket.Transport`
+  `check_origin`, `connect_info`, `3/4/5-tuple :stop` close codes, and graceful
+  shutdown draining (`PhoenixWebTransport.Drainer`).
+- **Cookie-less authentication bridging (`PhoenixWebTransport.Token` & `Plug`)**:
+  browsers send WebTransport `CONNECT` without cookies (`credentials: "omit"`).
+  `phoenix_wtransport` forwards `phoenix.js` `authToken` in a pre-join `:auth`
+  frame and provides `PhoenixWebTransport.Plug` (`Alt-Svc` + `POST /_wt/token`)
+  to mint short-lived signed `Phoenix.Token` credentials from Plug sessions.
+- **Automatic 3-tier fallback (`WebTransportTransport`)**: silently falls back
+  from WebTransport to WebSocket (with a `sessionStorage` cooldown circuit
+  breaker on UDP-blocked networks), then delegates `longPollFallbackMs` to
+  `phoenix.js`. Routes large binary pushes onto a secondary bidirectional
+  stream so file uploads do not stall heartbeats.
+- **Opt-in RFC 9297 Datagrams & runtime controls**: `PhoenixWebTransport.send_datagram/3`,
+  `session_info/1`, `path_stats/1`, `set_congestion_control/2` (`:bbr | :cubic | :newreno`),
+  and `set_stream_deadline/4`.
+- **Pure-OTP dev certificates (`PhoenixWebTransport.Cert`)**: generates 13-day
+  ECDSA P-256 certificates and SHA-256 hashes for Chromium `serverCertificateHashes`
+  using Erlang `:public_key` with no external `openssl` binary required.
+
+## Installation
+
+Add `phoenix_wtransport` to your dependencies in `mix.exs`:
+
+```elixir
+def deps do
+  [
+    {:phoenix_wtransport, "~> 0.1.0"}
+  ]
+end
+```
+
+Requires **Elixir `~> 1.18`** and **OTP 27+** (required by `erlang_quic`;
+`socket_backend: :socket` for OTP `socket` NIF GRO/GSO requires **Linux + OTP 27+**,
+while `:gen_udp` is the cross-platform default).
+
+## Usage
+
+### 1. Start the WebTransport supervisor
+
+Add `PhoenixWebTransport.Supervisor` (or `PhoenixWebTransport`) after your
+Phoenix `Endpoint` in `lib/my_app/application.ex`:
+
+```elixir
+children = [
+  MyAppWeb.Endpoint,
+  {PhoenixWebTransport.Supervisor,
+   endpoint: MyAppWeb.Endpoint,
+   port: 4433,
+   # In dev, omit certfile/keyfile to auto-generate a 13-day ECDSA P-256 cert in priv/cert
+   certfile: "/etc/letsencrypt/live/quic.myapp.example.com/fullchain.pem",
+   keyfile: "/etc/letsencrypt/live/quic.myapp.example.com/privkey.pem",
+   url: "https://quic.myapp.example.com:4433/live"}
+]
+```
+
+By default, `PhoenixWebTransport.Router` inspects `MyAppWeb.Endpoint.__sockets__/0`
+(for example `/live` and `/socket`) and inherits `check_origin`, `connect_info`,
+and `auth_token` settings.
+
+### 2. Optional Endpoint Plug (`Alt-Svc` & `/_wt/token`)
+
+In `lib/my_app_web/endpoint.ex` (after `Plug.Session`, before your router):
+
+```elixir
+plug PhoenixWebTransport.Plug,
+  token_path: "/_wt/token",
+  alt_svc: true
+```
+
+### 3. Expose URL & dev cert hash in root layout
+
+In `root.html.heex`:
+
+```html
+<meta name="wt-url" content={PhoenixWebTransport.url()} />
+<!-- Dev only (when using self-signed 13-day ECDSA certs): -->
+<meta name="wt-cert-hash" content={PhoenixWebTransport.cert_hash()} />
+```
+
+### 4. Configure the browser transport (`app.js`)
+
+Ensure your bundler (`esbuild`, Vite, or Bun) resolves `deps` (Phoenix's default
+esbuild config includes `NODE_PATH=../deps`):
+
+```js
+import {Socket} from "phoenix"
+import {LiveSocket} from "phoenix_live_view"
+import WebTransportTransport from "phoenix_wtransport"
+
+const csrfToken = document.querySelector("meta[name='csrf-token']")?.getAttribute("content")
+const wtUrl = document.querySelector("meta[name='wt-url']")?.getAttribute("content")
+const certHash = document.querySelector("meta[name='wt-cert-hash']")?.getAttribute("content")
+
+const transport = WebTransportTransport.configure({
+  wtUrl,
+  certHash,
+  handshakeTimeoutMs: 1800
+})
+
+const liveSocket = new LiveSocket("/live", Socket, {
+  transport,
+  longPollFallbackMs: 5000,
+  params: {_csrf_token: csrfToken}
+})
+
+liveSocket.connect()
+```
 
 ## How it works
 
 ```
 browser                                     server
-  |-- CONNECT :protocol=webtransport ---------> handler: socket.connect/1  (Phoenix.Socket.Transport)
-  |-- bidi stream: client frames ------------> handle_in/2  (joins, events, heartbeats)
+  |-- CONNECT :protocol=webtransport ---------> Quic.Listener -> Quic.Session -> SessionEngine
+  |-- bidi stream (control / upload) --------> Phoenix.Socket.Transport (connect/init/handle_in)
   |<-- uni stream, lane 0 -------------------- control: join reply, root diffs, events, replies
   |<-- uni stream, lane 1 -------------------- component 1 deltas
   |<-- uni stream, lane N -------------------- component N deltas
 ```
 
-| Piece | File | Role |
-|---|---|---|
-| `PhoenixWebTransport.LaneSerializer` | `lib/phoenix_wtransport/lane_serializer.ex` | A `Phoenix.Socket.Serializer` that splits one `diff` push into per-component frames. **This is the idea.** |
-| `PhoenixWebTransport.Supervisor` | `lib/phoenix_wtransport/supervisor.ex` | Supervises `Registry`, `DynamicSupervisor`, `Quic.Listener`, and `Drainer` |
-| `PhoenixWebTransport.Quic.Session` | `lib/phoenix_wtransport/quic/session.ex` | WebTransport session on `erlang_quic` driving `SessionEngine` + `LaneScheduler` (RFC 9218 urgency & congestion pacing) |
-| `PhoenixWebTransport.Quic.Listener` | `lib/phoenix_wtransport/quic/listener.ex` | Starts the `erlang_quic` HTTP/3 server on a UDP port beside your existing endpoint (`:gen_udp` default, `:socket` opt-in on Linux) |
-| `PhoenixWebTransport.Lanes` | `lib/phoenix_wtransport/lanes.ex` | Shared lane routing, causal barrier & RFC 9297 datagram helpers |
-| `PhoenixWebTransport.Frame` | `lib/phoenix_wtransport/frame.ex` | Bounded length-prefixed framing on streams |
-| `PhoenixWebTransport.Cert` | `lib/phoenix_wtransport/cert.ex` | 13-day ECDSA P-256 dev cert for Chrome's `serverCertificateHashes` |
-| `WebTransportTransport` | `assets/js/phoenix_wtransport.js` | WebSocket-shaped class handed to `LiveSocket` via the `transport` option |
+Each server unidirectional stream starts with a 4-byte lane header (`<<lane::32>>`),
+followed by bounded length-prefixed frames (`<<len::32, type::8, payload>>`).
+Control and structural diffs stay on lane `0`; independent component deltas are
+isolated across lanes by `LaneScheduler` and dispatched in the browser directly
+into `phoenix.js`.
 
-The split rule: a component diff without statics (`s`) is a pure delta to a
-component the browser already holds and travels alone on lane `cid`.
-Everything else (root diff, new or reset components, events, title, replies)
-stays on lane 0. Full design, edge cases and measurements are in
-[docs/SPEC.md](docs/SPEC.md).
+## Hosting & network notes
 
-## Server requirements
+- WebTransport requires a **direct UDP path** to the BEAM (e.g., UDP `443` or
+  `4433` on a VPS or QUIC-capable edge) with a valid TLS certificate in
+  production.
+- Standard HTTP reverse proxies and Cloudflare Tunnel do not proxy origin
+  WebTransport sessions; clients behind UDP-blocking networks automatically fall
+  back to WebSocket / LongPoll via `WebTransportTransport`.
+- On Linux OTP 27+, pass `socket_backend: :socket` to opt into `erlang_quic`'s
+  OTP `socket` NIF UDP GRO/GSO path (other platforms safely fall back to `:gen_udp`).
 
-Your Phoenix endpoint keeps running on **Bandit** (or Cowboy) exactly as it
-does today, for HTTP and the WebSocket fallback. The QUIC listener is a
-separate OTP supervision tree (`PhoenixWebTransport.Supervisor`), because Bandit
-and Thousand Island are TCP only. It runs purely on [benoitc/erlang_quic](https://github.com/benoitc/erlang_quic) (`~> 3.3.2`) from Hex with zero native C dependencies (`:gen_udp` default, or `socket_backend: :socket` for OTP `socket` NIF GRO/GSO on Linux OTP 27+). Elixir 1.18+, OTP 26+.
+## Repository layout
 
-Prior art worth knowing: [bugnano/wtransport-elixir](https://github.com/bugnano/wtransport-elixir)
-(Rustler bindings to the Rust `wtransport` crate, server side, Thousand
-Island-shaped API). Thanks to mat-hek on the Elixir Forum for pointing at
-erlang_quic.
-
-## Usage
-
-```elixir
-# mix.exs
-{:phoenix_wtransport, github: "jfreeze/phoenix_wtransport"}
-
-# application.ex, after your endpoint
-{PhoenixWebTransport.Supervisor,
- endpoint: MyAppWeb.Endpoint,
- port: 4433,
- check_origin: ["https://myapp.example.com"],
- certfile: "/etc/letsencrypt/live/quic.myapp.example.com/fullchain.pem",
- keyfile: "/etc/letsencrypt/live/quic.myapp.example.com/privkey.pem",
- url: "https://quic.myapp.example.com:4433/live"}
+```
+lib/
+  phoenix_wtransport.ex                      Public facade & runtime control APIs
+  phoenix_wtransport/
+    backend.ex                               Backend behaviour (:quic)
+    cert.ex                                  Pure-OTP 13-day ECDSA P-256 cert & hash
+    connect_info.ex                          Phoenix.Socket.Transport connect_info parity
+    drainer.ex                               Graceful batched session shutdown drainer
+    frame.ex                                 Bounded stream frame codec (:text, :binary, :auth)
+    lanes.ex                                 Lane routing, causal barrier & datagram helpers
+    lane_scheduler.ex                        3-tier O(1) :queue scheduler & shortest-first drain
+    lane_serializer.ex                       Phoenix.Socket.Serializer component splitter
+    memory_budget.ex                         Shared :atomics outbound parked-byte ceiling
+    origin.ex                                Phoenix check_origin parity
+    plug.ex                                  Optional Alt-Svc & /_wt/token endpoint plug
+    router.ex                                Endpoint.__sockets__/0 introspection & routing
+    session_engine.ex                        Shared Phoenix.Socket.Transport protocol core
+    supervisor.ex                            Registry, DynamicSupervisor, Listener & Drainer
+    token.ex                                 Signed short-lived Phoenix.Token helper
+    quic/
+      listener.ex                            erlang_quic HTTP/3 listener
+      session.ex                             erlang_quic session & watermark pacing
+assets/js/phoenix_wtransport.js              Browser transport (WT -> WS -> LongPoll)
+test/                                        Unit, erlang_quic integration & Node JS tests
+demo/                                        Side-by-side WebSocket vs WebTransport Phoenix app
+docs/                                        Architecture decision records & protocol spec
+scripts/impair.sh                            macOS dummynet traffic shaping for benchmarks
 ```
 
-```html
-<!-- root layout -->
-<meta name="wt-url" content={PhoenixWebTransport.url()} />
-<meta name="wt-cert-hash" content={PhoenixWebTransport.cert_hash()} />  <!-- dev only -->
-```
+## Demo & verification
 
-```js
-// app.js
-import WebTransportTransport from "phoenix_wtransport"
-const transport = WebTransportTransport.configure({
-  wtUrl: document.querySelector("meta[name='wt-url']")?.content,
-  certHash: document.querySelector("meta[name='wt-cert-hash']")?.content,
-  handshakeTimeoutMs: 1800
-})
-const liveSocket = new LiveSocket("/live", Socket, {transport, longPollFallbackMs: 5000, params: {...}})
-```
-
-No native build step is required; it binds dual-stack when supported. On Linux
-OTP 27+, pass `socket_backend: :socket` to opt into OTP `socket` NIF GRO/GSO.
-
-## Demo and test harness
-
-`demo/` is a Phoenix app that runs the same LiveView over WebSocket and over
-WebTransport side by side, with a scoreboard that says which is ahead and
-why. `scripts/impair.sh` shapes loopback with dummynet so the network
-becomes the bottleneck.
+Run the library verification suite from the repository root:
 
 ```sh
-cd demo && mix setup && mix phx.server     # pure Erlang erlang_quic, no native build
-open http://localhost:4000
-sudo ../scripts/impair.sh on               # 20 Mbit/s, 20 ms; sudo ../scripts/impair.sh off
+mix precommit
+node --test test/js/phoenix_wtransport.test.mjs
 ```
 
-Headless runs: `/demo?transport=wt&rows=2000&hold=8000` keeps the page's
-load event pending so `chrome --headless=new --dump-dom` captures the stats
-after 8 seconds.
+Run the side-by-side comparison demo app:
 
-## Status
-
-Done and verified locally:
-
-- Chrome connects over WebTransport, LiveView mounts, joins, receives diffs
-  and sends events through the lane serializer and handler.
-- Per-component streams: a two-component page shows lane 0 (join), lane 1
-  (small component, KBs), lane 2 (large component, MBs).
-- Stream priority set per frame: on erlang_quic through its RFC 9218
-  urgency API, on cowboy either by peeking at the quicer handle (default,
-  unpatched cowboy) or through a new cowboy command
-  (`patches/0001-cowboy-webtransport-set-stream-priority.patch`, verified).
-- Two session layers, erlang_quic (pure Erlang) and cowboy+quicer, behind
-  the same handler and browser class.
-- A vanished peer ends the session promptly instead of buffering forever.
-- Unit tests for the split rule and framing; LiveView tests for the demo.
-
-Large frames (2026-09-30). byhemechi warned on the forum that erlang_quic
-could crash on large sends. Reproduced with a 40 MB diff
-(`rows=20000&pad=250`) on a week-old erlang_quic commit: a full send queue
-ended the session, and one run in four Chrome closed the connection with
-"Flow control violation". Both are fixed upstream in erlang_quic 2.0.2 and
-2.1.0, which this library now requires (`{:quic, "~> 2.1"}` from Hex). What
-remains on this side:
-
-- The session cuts frames into 64 KiB chunks. When erlang_quic answers
-  `send_queue_full` (16 MiB per connection), the rest is parked per lane
-  and retried every 20 ms, capped at 64 MiB for a peer that stops reading.
-- The browser class assembles each frame once, in linear time.
-- Verified: three runs of 125 MB each reach Chrome with no close frame and
-  with small frames still arriving on their own lane.
-
-Not done:
-
-- **A clean measurement showing the win.** On unthrottled loopback both
-  transports are identical, as expected (the browser's DOM patch dominates).
-  A loopback dummynet run needs the MTU and queue fixes in `impair.sh` and
-  one session per pipe; the definitive test is a phone on cellular.
-- **Automatic fallback** to WebSocket on handshake failure (the demo only
-  falls back when the API is absent). Required: some networks drop UDP 443,
-  and Safari support (26.4+) is recent.
-- **Auth on connect.** WebTransport sends no cookies, so there is no Plug
-  session. LiveView still verifies its signed page token, but
-  `live_socket_id` and session-reading `on_mount` hooks need a signed
-  connect param, the way Phoenix's WebSocket auth token works.
-- **Cross-lane ordering**: events pushed alongside a component delta may
-  fire before the delta lands. Fix: a per-diff sequence number.
-- **Endpoint integration** (`socket "/live", ..., webtransport: [...]`).
-- **Deciding whether to keep the cowboy backend at all.** It is now
-  optional and only a second implementation of the same session protocol.
-- **Hosting**: needs a UDP path from the browser to the BEAM with a public
-  cert. Cloudflare Tunnel and Cloudflare's HTTP edge do not carry
-  WebTransport sessions to an origin. Cloudflare Spectrum (Enterprise, paid
-  add-on) forwards raw UDP and should pass QUIC through, unverified here. A
-  plain VPS, a port forward, or any host with a public UDP port works.
-- **A relay path that works behind Cloudflare.** Cloudflare runs
-  [MoQ relays](https://blog.cloudflare.com/moq/) on its edge (tech preview,
-  free): browsers subscribe over WebTransport, an origin publishes over an
-  outbound QUIC connection, and tracks may carry any data. That is the same
-  outbound-only shape as a tunnel. A LiveView transport on MoQ would publish
-  one track per component and subscribe to an events track from the
-  browser; the lane split and priority rule carry over as track priorities.
-  Elixir clients exist: [moqx](https://github.com/dmorn/moqx) (pure Elixir on
-  quicer, drafts 18 and Lite 05, relay-interop tested) and
-  [ex_moq](https://github.com/membraneframework/ex_moq) (Rustler bindings to
-  moq-dev). Not built; noted as the way to reach browsers without a direct
-  UDP port.
-
-## Upstream
-
-- `patches/0001-cowboy-webtransport-set-stream-priority.patch`: adds a
-  `{set_stream_priority, StreamID, Prio}` WebTransport command to cowboy
-  2.19, so handlers stop reading the connection process dictionary.
-  Submitted upstream as [ninenines/cowboy#1725](https://github.com/ninenines/cowboy/pull/1725)
-  (ticket [#1724](https://github.com/ninenines/cowboy/issues/1724)), with a
-  test case; cowboy's WebTransport suite passes 21/21 with it.
-- Proposal for cowboy: compile the HTTP/3 modules whenever `quicer` is a
-  dependency, instead of requiring the `COWBOY_QUICER` macro. Mix cannot
-  pass `erl_opts` to a rebar3 dependency, so today every Elixir user needs
-  the `ERL_COMPILER_OPTIONS` workaround in `scripts/build_quic.sh`.
-- Nothing needed in Phoenix or LiveView: the `Phoenix.Socket.Transport`
-  behaviour, the per-transport serializer option and `phoenix.js`'s
-  `transport` option were enough.
-
-## Layout
-
+```sh
+cd demo && mix setup && mix phx.server
 ```
-lib/phoenix_wtransport/      the library (pure-Erlang erlang_quic backend)
-assets/js/                   the browser transport class (phoenix_wtransport.js)
-test/                        unit, erlang_quic integration, and JS tests
-demo/                        Phoenix app: side-by-side comparison (shares ../deps and ../_build)
-scripts/impair.sh            macOS dummynet shaping for the demo
-docs/SPEC.md                 design, edge cases, measurements
-```
+
+Then open `http://localhost:4000`.
+
+## Credits & prior art
+
+- [`benoitc/erlang_quic`](https://github.com/benoitc/erlang_quic) — pure-Erlang
+  QUIC & HTTP/3 stack powering the transport layer.
+- [`bugnano/wtransport-elixir`](https://github.com/bugnano/wtransport-elixir) —
+  Rustler/wtransport prior art for WebTransport in Elixir.
+- Original prototype architecture and protocol spec documented in
+  [`docs/SPEC.md`](docs/SPEC.md).
 
 ## License
 
-MIT
+Apache License 2.0 [LICENSE](LICENSE).
