@@ -66,6 +66,17 @@ Tracks the QUIC / HTTP/3 server backend decision, why the prototype `cowboy` + `
   - *Fix rule*: `Quic.Listener.resolve_socket_backend/1` only forwards `:socket` when
     `:os.type() == {:unix, :linux}` and resolves `:socket` / `:auto` to `:gen_udp` on
     Windows/macOS so shared cross-OS configs always work safely.
+- **2026-12-14 — Zero-downtime TLS certificate hot-reload via `erlang_quic` `sni_callback`**:
+  - *Chosen*: `Quic.Listener` keeps active `{cert, cert_chain, key}` in a `read_concurrency: true`
+    ETS table and supplies a default `sni_callback` in `quic_opts` (respecting any user-supplied
+    `sni_callback`). `PhoenixWebTransport.reload_certs/1` (and optional periodic mtime/dev-cert
+    checking via `cert_reload_interval_ms`, default `60_000` ms) validates the new PEM/DER pair
+    before swapping the ETS entry and updating `:cert_hash` in `:persistent_term`, emitting
+    `[:phoenix_wtransport, :listener, :cert_reloaded]` without restarting the UDP socket or
+    dropping active sessions.
+  - *Rejected*: restarting `quic_h3` on cert renewal (drops all live QUIC connections and causes
+    thundering-herd reconnects).
+
 - **2026-12-03 — Stripped `cowboy` + `quicer` backend**:
   - Removed `PhoenixWebTransport.Cowboy.*`, `scripts/build_quic.sh`, `patches/`, and
     `:cowboy`/`:quicer` dependencies in favor of a single `erlang_quic` backend with

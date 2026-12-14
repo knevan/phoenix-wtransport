@@ -54,6 +54,53 @@ defmodule PhoenixWebTransport.Supervisor do
     |> Drainer.sessions()
   end
 
+  @doc """
+  Returns the listener child pid for `supervisor`, or `:error` if `supervisor`
+  is not a running `PhoenixWebTransport.Supervisor`.
+  """
+  @spec listener_pid(Supervisor.supervisor()) :: {:ok, pid()} | :error
+  def listener_pid(supervisor \\ __MODULE__) do
+    with pid when is_pid(pid) <- GenServer.whereis(supervisor),
+         true <- wt_supervisor_process?(pid),
+         child_pid when is_pid(child_pid) <- find_child_pid(pid, :listener) do
+      {:ok, child_pid}
+    else
+      _ -> :error
+    end
+  catch
+    :exit, _ -> :error
+  end
+
+  defp wt_supervisor_process?(pid) when node(pid) == node() do
+    case :erlang.process_info(pid, {:dictionary, :"$initial_call"}) do
+      {{:dictionary, :"$initial_call"}, {:supervisor, __MODULE__, 1}} -> true
+      _ -> false
+    end
+  end
+
+  defp wt_supervisor_process?(_pid), do: true
+
+  @doc """
+  Returns lightweight operational stats (`active_sessions`,
+  `memory_budget_used_bytes`, `memory_budget_limit_bytes`) for `supervisor`, or
+  `:error` when not running.
+  """
+  @spec stats(Supervisor.supervisor()) ::
+          {:ok,
+           %{
+             active_sessions: non_neg_integer(),
+             memory_budget_used_bytes: non_neg_integer(),
+             memory_budget_limit_bytes: pos_integer() | :infinity
+           }}
+          | :error
+  def stats(supervisor \\ __MODULE__) do
+    with {:ok, listener} <- listener_pid(supervisor) do
+      {:ok, GenServer.call(listener, :stats)}
+    end
+  catch
+    :exit, _ -> :error
+  end
+
   @impl true
   def init({name, opts}) do
     backend = Keyword.get(opts, :backend, :quic)
@@ -113,12 +160,17 @@ defmodule PhoenixWebTransport.Supervisor do
   end
 
   defp child_pid!(supervisor, child_id) do
+    find_child_pid(supervisor, child_id) ||
+      raise "WebTransport supervisor child #{inspect(child_id)} is not running"
+  end
+
+  defp find_child_pid(supervisor, child_id) do
     supervisor
     |> Supervisor.which_children()
     |> Enum.find_value(fn
       {^child_id, pid, _type, _mods} when is_pid(pid) -> pid
       _ -> nil
-    end) || raise "WebTransport supervisor child #{inspect(child_id)} is not running"
+    end)
   end
 
   defp derive_names(name, opts) when is_atom(name) do

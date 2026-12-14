@@ -68,6 +68,15 @@ lives inside the transport wrapper rather than in `phoenix.js` or page-boot `if`
 
 ## Revision Notes
 
+- **2026-12-14 — TypeScript declarations, `bufferedAmount` tracking, and network-change cooldown reset**:
+  - Shipped `assets/js/phoenix_wtransport.d.ts` (referenced via `"types"` in `package.json`,
+    still omitting `"type": "module"`).
+  - `bufferedAmount` now reflects live in-flight bytes across control and upload `writer.write`
+    promises in WebTransport mode and delegates to `ws.bufferedAmount` in WebSocket fallback.
+  - Added `resetCooldownOnNetworkChange` (default `true`): listens to `online` and
+    `navigator.connection` `change` events to clear the `sessionStorage` cooldown immediately
+    when a client moves off a UDP-blocked network, detaching listeners on `finish`/`fail`/`close`.
+
 - **2026-12-03 — Keep root `package.json` without `"type": "module"`**:
   - *What happened*: setting `"type": "module"` in the root `package.json` caused `esbuild` in
     the nested `demo/` Phoenix app to treat CommonJS vendor scripts (`demo/assets/vendor/topbar.js`)

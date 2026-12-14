@@ -151,8 +151,8 @@ export default class WebTransportTransport {
     this.onmessage = () => {}
     this.onclose = () => {}
     this.skipHeartbeat = false
-    this.bufferedAmount = 0
 
+    this._bufferedAmount = 0
     this._binaryType = "arraybuffer"
     this._config = config
     this._protocols = protocols
@@ -164,6 +164,7 @@ export default class WebTransportTransport {
     this._handshakeTimeoutMs = numberOr(config.handshakeTimeoutMs, DEFAULT_HANDSHAKE_TIMEOUT_MS)
     this._cooldownMs = numberOr(config.cooldownMs, DEFAULT_COOLDOWN_MS)
     this._cooldownKey = config.cooldownKey || DEFAULT_COOLDOWN_KEY
+    this._resetCooldownOnNetworkChange = config.resetCooldownOnNetworkChange !== false
     this._uploadStreamThreshold = numberOr(config.uploadStreamThreshold, DEFAULT_UPLOAD_STREAM_THRESHOLD)
     this._barrierTimeoutMs = numberOr(config.barrierTimeoutMs, DEFAULT_BARRIER_TIMEOUT_MS)
     this._maxBarrierQueue = numberOr(config.maxBarrierQueue, DEFAULT_MAX_BARRIER_QUEUE)
@@ -185,6 +186,8 @@ export default class WebTransportTransport {
     this._handshakeTimer = null
     this._statsTimer = null
     this._statsDirty = false
+    this._networkListener = null
+    this._networkConnection = null
     this._ws = null
     this.transport = null
     this.control = null
@@ -198,7 +201,15 @@ export default class WebTransportTransport {
     this._closedLanes = new Set()
     this._barrierQueue = []
 
+    this._attachNetworkListeners()
     this.connect()
+  }
+
+  get bufferedAmount(){
+    if(this._mode === "websocket" && this._ws){
+      return typeof this._ws.bufferedAmount === "number" ? this._ws.bufferedAmount : 0
+    }
+    return this._bufferedAmount
   }
 
   get binaryType(){
@@ -480,11 +491,17 @@ export default class WebTransportTransport {
 
     this._emitStats()
     const attemptId = this._attemptId
-    this.writer.write(frame).catch(error => {
-      if(this._isAttemptActive(attemptId) && this.readyState === OPEN){
-        this.fail(error)
-      }
-    })
+    const frameLen = frame.length
+    this._bufferedAmount += frameLen
+    this.writer.write(frame)
+      .catch(error => {
+        if(this._isAttemptActive(attemptId) && this.readyState === OPEN){
+          this.fail(error)
+        }
+      })
+      .finally(() => {
+        this._bufferedAmount = Math.max(0, this._bufferedAmount - frameLen)
+      })
   }
 
   close(code, reason){
@@ -501,6 +518,8 @@ export default class WebTransportTransport {
           this._ws.close()
         }
       } catch(_e){
+        this._clearStatsTimer()
+        this._detachNetworkListeners()
         this.readyState = CLOSED
       }
       return
@@ -523,6 +542,8 @@ export default class WebTransportTransport {
     this._clearHandshakeTimer()
     this._clearStatsTimer()
     this._clearBarriers()
+    this._detachNetworkListeners()
+    this._bufferedAmount = 0
     this.readyState = CLOSED
     const closeCode = info && info.closeCode !== undefined ? info.closeCode : 1000
     const reason = (info && info.reason) || ""
@@ -534,6 +555,8 @@ export default class WebTransportTransport {
     this._clearHandshakeTimer()
     this._clearStatsTimer()
     this._clearBarriers()
+    this._detachNetworkListeners()
+    this._bufferedAmount = 0
     this.readyState = CLOSED
     console.warn("[phoenix_wtransport] session failed:", error && (error.message || error), this.url)
     this.onerror(error)
@@ -627,6 +650,38 @@ export default class WebTransportTransport {
     }
   }
 
+  _attachNetworkListeners(){
+    if(!this._resetCooldownOnNetworkChange || this._networkListener){ return }
+    const onNetworkChange = () => this._clearCooldown()
+    this._networkListener = onNetworkChange
+
+    if(typeof globalThis.addEventListener === "function"){
+      try { globalThis.addEventListener("online", onNetworkChange) } catch(_e){}
+    }
+
+    const conn = typeof navigator !== "undefined" ? navigator.connection : null
+    if(conn && typeof conn.addEventListener === "function"){
+      this._networkConnection = conn
+      try { conn.addEventListener("change", onNetworkChange) } catch(_e){}
+    }
+  }
+
+  _detachNetworkListeners(){
+    const onNetworkChange = this._networkListener
+    if(!onNetworkChange){ return }
+    this._networkListener = null
+
+    if(typeof globalThis.removeEventListener === "function"){
+      try { globalThis.removeEventListener("online", onNetworkChange) } catch(_e){}
+    }
+
+    const conn = this._networkConnection
+    this._networkConnection = null
+    if(conn && typeof conn.removeEventListener === "function"){
+      try { conn.removeEventListener("change", onNetworkChange) } catch(_e){}
+    }
+  }
+
   _clearHandshakeTimer(){
     if(this._handshakeTimer !== null){
       clearTimeout(this._handshakeTimer)
@@ -682,6 +737,7 @@ export default class WebTransportTransport {
     }
 
     this._mode = "websocket"
+    this._bufferedAmount = 0
     this._stats.transport = "websocket"
     this._stats.mode = "websocket"
     this._stats.fallbackReason = reason
@@ -755,6 +811,8 @@ export default class WebTransportTransport {
 
     ws.onclose = event => {
       if(this.readyState === CLOSED){ return }
+      this._clearStatsTimer()
+      this._detachNetworkListeners()
       this.readyState = CLOSED
       this.onclose(event || {code: 1006, reason: "", wasClean: false})
     }
@@ -762,6 +820,8 @@ export default class WebTransportTransport {
 
   _writeUpload(frame){
     const attemptId = this._attemptId
+    const frameLen = frame.length
+    this._bufferedAmount += frameLen
     this._uploadWriteQueue = this._uploadWriteQueue
       .then(async () => {
         if(!this._isAttemptActive(attemptId) || this.readyState !== OPEN){ return }
@@ -776,6 +836,9 @@ export default class WebTransportTransport {
         if(this._isAttemptActive(attemptId) && this.readyState === OPEN){
           this.fail(error)
         }
+      })
+      .finally(() => {
+        this._bufferedAmount = Math.max(0, this._bufferedAmount - frameLen)
       })
   }
 

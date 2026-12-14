@@ -98,6 +98,21 @@ defmodule PhoenixWebTransport.Cert do
     {cert, key}
   end
 
+  @doc """
+  Returns `true` when `cert_path`/`key_path` is missing, unreadable, malformed,
+  or older than the 12-day dev cert refresh threshold.
+  """
+  @spec stale?(Path.t(), Path.t()) :: boolean()
+  def stale?(cert, key) do
+    case {File.stat(cert, time: :posix), File.stat(key, time: :posix)} do
+      {{:ok, %{mtime: mtime}}, {:ok, _}} ->
+        System.os_time(:second) - mtime > @max_age_days * 86_400 or not valid_pem_pair?(cert, key)
+
+      _ ->
+        true
+    end
+  end
+
   @doc "Lowercase hex SHA-256 of the certificate's DER bytes."
   @spec hash_hex(Path.t()) :: String.t()
   def hash_hex(cert_path) do
@@ -179,16 +194,6 @@ defmodule PhoenixWebTransport.Cert do
 
     cert_der = :public_key.pkix_sign(tbs, ec_priv)
     {cert_der, ec_priv}
-  end
-
-  defp stale?(cert, key) do
-    case {File.stat(cert, time: :posix), File.stat(key, time: :posix)} do
-      {{:ok, %{mtime: mtime}}, {:ok, _}} ->
-        System.os_time(:second) - mtime > @max_age_days * 86_400 or not valid_pem_pair?(cert, key)
-
-      _ ->
-        true
-    end
   end
 
   defp valid_pem_pair?(cert_path, key_path) do

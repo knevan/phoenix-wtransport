@@ -548,6 +548,144 @@ defmodule PhoenixWebTransport.QuicIntegrationTest do
            ] = Jason.decode!(barrier_json)
   end
 
+  @tag :tmp_dir
+  test "hot-reloads TLS certificates without restarting the listener or dropping existing sessions",
+       %{tmp_dir: dir} do
+    cert_path = Path.join(dir, "cert.pem")
+    key_path = Path.join(dir, "key.pem")
+    {cert_a_der, key_a} = Cert.generate_keypair()
+    hash_a = Cert.hash_hex_der(cert_a_der)
+    write_pem_pair!(cert_path, key_path, cert_a_der, key_a)
+
+    parent = self()
+    handler_id = :"wt_cert_reload_#{System.unique_integer([:positive])}"
+
+    :telemetry.attach(
+      handler_id,
+      [:phoenix_wtransport, :listener, :cert_reloaded],
+      fn event, measurements, metadata, _ ->
+        send(parent, {:telemetry, event, measurements, metadata})
+      end,
+      nil
+    )
+
+    on_exit(fn -> :telemetry.detach(handler_id) end)
+
+    listener_name = :"wt_reload_test_#{System.unique_integer([:positive])}"
+
+    {:ok, listener} =
+      start_supervised(
+        Supervisor.child_spec(
+          {Listener,
+           [
+             name: listener_name,
+             server_name: listener_name,
+             register: false,
+             endpoint: TestEndpoint,
+             socket: TestSocket,
+             path: "/live",
+             port: 0,
+             certfile: cert_path,
+             keyfile: key_path,
+             cert_reload_interval_ms: false,
+             check_origin: false
+           ]},
+          id: listener_name
+        )
+      )
+
+    Application.put_env(:phoenix_wtransport, :test_notify_pid, self())
+    on_exit(fn -> Application.delete_env(:phoenix_wtransport, :test_notify_pid) end)
+
+    port = Listener.port(listener)
+
+    # 1) Client 1 connects trusting cert A; verify webtransport?/1 identifies the live session pid.
+    {:ok, client1} = connect_wt_client(port, cert_a_der)
+    on_exit(fn -> safe_close_client(client1) end)
+    sid1 = open_wt_session!(client1, "/live/webtransport?vsn=2.0.0")
+    assert_receive {:socket_init, session1_pid}, 5_000
+    assert PhoenixWebTransport.webtransport?(session1_pid)
+    assert PhoenixWebTransport.webtransport?(%{transport_pid: session1_pid})
+
+    # 2) Rotate cert on disk to cert B and hot-reload.
+    {cert_b_der, key_b} = Cert.generate_keypair()
+    hash_b = Cert.hash_hex_der(cert_b_der)
+    assert hash_a != hash_b
+    write_pem_pair!(cert_path, key_path, cert_b_der, key_b)
+
+    assert {:ok, %{cert_hash: ^hash_b, changed?: true}} =
+             PhoenixWebTransport.reload_certs(listener)
+
+    assert_receive {:telemetry, [:phoenix_wtransport, :listener, :cert_reloaded], %{count: 1},
+                    %{backend: :quic, changed?: true}}
+
+    # 3) Client 2 connects on the SAME port trusting ONLY cert B -> handshake succeeds.
+    {:ok, client2} = connect_wt_client(port, cert_b_der)
+    on_exit(fn -> safe_close_client(client2) end)
+    _sid2 = open_wt_session!(client2, "/live/webtransport?vsn=2.0.0")
+    assert_receive {:socket_init, session2_pid}, 5_000
+    assert session2_pid != session1_pid
+
+    # 4) Existing Client 1 session stayed open and responsive across cert rotation.
+    send_client_frame(client1, sid1, :text, "still-alive")
+    assert_receive {:socket_in, :text, "still-alive"}, 5_000
+
+    # 5) Corrupted file on disk returns {:error, _} without crashing or clobbering active cert B.
+    File.write!(cert_path, "not-a-valid-pem")
+    assert {:error, _reason} = PhoenixWebTransport.reload_certs(listener)
+    assert Process.alive?(listener)
+
+    {:ok, client3} = connect_wt_client(port, cert_b_der)
+    on_exit(fn -> safe_close_client(client3) end)
+    _sid3 = open_wt_session!(client3, "/live/webtransport?vsn=2.0.0")
+    assert_receive {:socket_init, _session3_pid}, 5_000
+  end
+
+  defp write_pem_pair!(cert_path, key_path, cert_der, ec_priv) do
+    cert_pem = :public_key.pem_encode([{:Certificate, cert_der, :not_encrypted}])
+    key_pem = :public_key.pem_encode([:public_key.pem_entry_encode(:ECPrivateKey, ec_priv)])
+    File.write!(cert_path, cert_pem)
+    File.write!(key_path, key_pem)
+  end
+
+  defp connect_wt_client(port, cert_der) do
+    :quic_h3.connect("127.0.0.1", port, %{
+      sync: true,
+      cacerts: [cert_der],
+      h3_datagram_enabled: true,
+      settings: %{enable_connect_protocol: 1, h3_datagram: 1, wt_enabled: 1},
+      stream_type_handler: fn
+        :uni, _sid, 0x54 -> :claim
+        :bidi, _sid, 0x41 -> :claim
+        _, _, _ -> :ignore
+      end
+    })
+  end
+
+  defp open_wt_session!(client, path) do
+    headers = [
+      {":method", "CONNECT"},
+      {":protocol", "webtransport"},
+      {":scheme", "https"},
+      {":authority", "localhost"},
+      {":path", path}
+    ]
+
+    {:ok, sid} = :quic_h3.request(client, headers)
+
+    receive do
+      {:quic_h3, ^client, {:response, ^sid, 200, _resp_headers}} -> sid
+    after
+      5_000 -> flunk("timed out waiting for 200 CONNECT response")
+    end
+  end
+
+  defp safe_close_client(client) do
+    :quic_h3.close(client)
+  catch
+    _, _ -> :ok
+  end
+
   defp start_wt_session(dir, opts \\ []) do
     Application.put_env(:phoenix_wtransport, :test_notify_pid, self())
     on_exit(fn -> Application.delete_env(:phoenix_wtransport, :test_notify_pid) end)

@@ -5,9 +5,13 @@
   "license": "Apache-2.0",
   "main": "./assets/js/phoenix_wtransport.js",
   "module": "./assets/js/phoenix_wtransport.js",
+  "types": "./assets/js/phoenix_wtransport.d.ts",
   "repository": {
     "type": "git",
     "url": "https://github.com/knevan/phoenix-wtransport.git"
   },
-  "files": ["assets/js/phoenix_wtransport.js"]
+  "files": [
+    "assets/js/phoenix_wtransport.js",
+    "assets/js/phoenix_wtransport.d.ts"
+  ]
 }

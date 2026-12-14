@@ -25,10 +25,11 @@ the standard `phoenix.js` socket contract, without patching `phoenix`,
 
 ## Features
 
-- **Per-component QUIC lanes (`PhoenixWebTransport.LaneSerializer`)**: splits
-  component deltas (without statics `s`) onto dedicated lanes while keeping
-  control frames, root diffs, new/reset components, replies, joins, and
-  heartbeats on lane `0`.
+- **Per-component & Phoenix 1.8 `stream/3` QUIC lanes (`PhoenixWebTransport.LaneSerializer`)**:
+  splits independent `LiveComponent` deltas and pure Phoenix 1.8 `stream/3`
+  container updates onto dedicated lanes (opt out of stream splitting via
+  `split_streams: false`) while keeping control frames, root diffs, new/reset
+  components, replies, joins, and heartbeats on lane `0`.
 - **3-tier lane isolation & shortest-first scheduling (`PhoenixWebTransport.LaneScheduler`)**:
   isolates control (`0`), small interactive components (`< 4 KiB` EMA), and bulk
   components across bounded stream slots with O(1) `:queue` buffering, RFC 9218
@@ -40,19 +41,24 @@ the standard `phoenix.js` socket contract, without patching `phoenix`,
   explicit `:sockets` overrides), and mirrors `Phoenix.Socket.Transport`
   `check_origin`, `connect_info`, `3/4/5-tuple :stop` close codes, and graceful
   shutdown draining (`PhoenixWebTransport.Drainer`).
-- **Cookie-less authentication bridging (`PhoenixWebTransport.Token` & `Plug`)**:
+- **Cookie-less authentication bridging (`PhoenixWebTransport.Token`, `Plug`, & `LiveView`)**:
   browsers send WebTransport `CONNECT` without cookies (`credentials: "omit"`).
   `phoenix_wtransport` forwards `phoenix.js` `authToken` in a pre-join `:auth`
-  frame and provides `PhoenixWebTransport.Plug` (`Alt-Svc` + `POST /_wt/token`)
-  to mint short-lived signed `Phoenix.Token` credentials from Plug sessions.
-- **Automatic 3-tier fallback (`WebTransportTransport`)**: silently falls back
-  from WebTransport to WebSocket (with a `sessionStorage` cooldown circuit
-  breaker on UDP-blocked networks), then delegates `longPollFallbackMs` to
-  `phoenix.js`. Routes large binary pushes onto a secondary bidirectional
-  stream so file uploads do not stall heartbeats.
-- **Opt-in RFC 9297 Datagrams & runtime controls**: `PhoenixWebTransport.send_datagram/3`,
-  `session_info/1`, `path_stats/1`, `set_congestion_control/2` (`:bbr | :cubic | :newreno`),
-  and `set_stream_deadline/4`.
+  frame, provides `PhoenixWebTransport.Plug` (`Alt-Svc` + CSRF/origin-protected
+  `POST /_wt/token`) to mint short-lived signed `Phoenix.Token` credentials, and
+  ships `PhoenixWebTransport.LiveView` (`on_mount {PhoenixWebTransport.LiveView, :verify_token}`).
+- **Automatic 3-tier fallback (`WebTransportTransport`, with TypeScript `.d.ts`)**:
+  silently falls back from WebTransport to WebSocket (with a `sessionStorage`
+  cooldown circuit breaker that auto-clears on network recovery), then delegates
+  `longPollFallbackMs` to `phoenix.js`. Routes large binary pushes onto a
+  secondary bidirectional stream and tracks live `bufferedAmount`.
+- **Opt-in RFC 9297 Datagrams, Observability & Live Cert Reload**:
+  `PhoenixWebTransport.webtransport?/1`, `push_datagram/4` (auto V2 JSON +
+  WebSocket fallback), `send_datagram/3`, `Telemetry.metrics/0` +
+  `periodic_measurements/1` for `Phoenix.LiveDashboard`, zero-downtime
+  `reload_certs/1` (plus automatic mtime polling via `erlang_quic` `sni_callback`),
+  `session_info/1`, `path_stats/1`, `set_congestion_control/2`, and
+  `set_stream_deadline/4`.
 - **Pure-OTP dev certificates (`PhoenixWebTransport.Cert`)**: generates 13-day
   ECDSA P-256 certificates and SHA-256 hashes for Chromium `serverCertificateHashes`
   using Erlang `:public_key` with no external `openssl` binary required.
@@ -173,37 +179,6 @@ into `phoenix.js`.
   back to WebSocket / LongPoll via `WebTransportTransport`.
 - On Linux OTP 27+, pass `socket_backend: :socket` to opt into `erlang_quic`'s
   OTP `socket` NIF UDP GRO/GSO path (other platforms safely fall back to `:gen_udp`).
-
-## Repository layout
-
-```
-lib/
-  phoenix_wtransport.ex                      Public facade & runtime control APIs
-  phoenix_wtransport/
-    backend.ex                               Backend behaviour (:quic)
-    cert.ex                                  Pure-OTP 13-day ECDSA P-256 cert & hash
-    connect_info.ex                          Phoenix.Socket.Transport connect_info parity
-    drainer.ex                               Graceful batched session shutdown drainer
-    frame.ex                                 Bounded stream frame codec (:text, :binary, :auth)
-    lanes.ex                                 Lane routing, causal barrier & datagram helpers
-    lane_scheduler.ex                        3-tier O(1) :queue scheduler & shortest-first drain
-    lane_serializer.ex                       Phoenix.Socket.Serializer component splitter
-    memory_budget.ex                         Shared :atomics outbound parked-byte ceiling
-    origin.ex                                Phoenix check_origin parity
-    plug.ex                                  Optional Alt-Svc & /_wt/token endpoint plug
-    router.ex                                Endpoint.__sockets__/0 introspection & routing
-    session_engine.ex                        Shared Phoenix.Socket.Transport protocol core
-    supervisor.ex                            Registry, DynamicSupervisor, Listener & Drainer
-    token.ex                                 Signed short-lived Phoenix.Token helper
-    quic/
-      listener.ex                            erlang_quic HTTP/3 listener
-      session.ex                             erlang_quic session & watermark pacing
-assets/js/phoenix_wtransport.js              Browser transport (WT -> WS -> LongPoll)
-test/                                        Unit, erlang_quic integration & Node JS tests
-demo/                                        Side-by-side WebSocket vs WebTransport Phoenix app
-docs/                                        Architecture decision records & protocol spec
-scripts/impair.sh                            macOS dummynet traffic shaping for benchmarks
-```
 
 ## Demo & verification
 

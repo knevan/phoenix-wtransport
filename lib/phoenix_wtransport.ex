@@ -15,21 +15,21 @@ defmodule PhoenixWebTransport do
   `PhoenixWebTransport.Plug` can read `url/0`, `port/0`, and `cert_hash/0`.
   """
 
-  alias PhoenixWebTransport.Cert
-  alias PhoenixWebTransport.Quic.Session, as: QuicSession
+  alias PhoenixWebTransport.{Cert, Supervisor}
+  alias PhoenixWebTransport.Quic.{Listener, Session}
 
   @key {__MODULE__, :opts}
 
   @doc "Child specification delegating to `PhoenixWebTransport.Supervisor`."
   @spec child_spec(keyword()) :: Supervisor.child_spec()
   def child_spec(opts) when is_list(opts) do
-    PhoenixWebTransport.Supervisor.child_spec(opts)
+    Supervisor.child_spec(opts)
   end
 
   @doc "Starts `PhoenixWebTransport.Supervisor` with the given options."
-  @spec start_link(keyword()) :: Supervisor.on_start()
+  @spec start_link(keyword()) :: Elixir.Supervisor.on_start()
   def start_link(opts) when is_list(opts) do
-    PhoenixWebTransport.Supervisor.start_link(opts)
+    Supervisor.start_link(opts)
   end
 
   @doc false
@@ -83,32 +83,124 @@ defmodule PhoenixWebTransport do
     end
   end
 
+  @doc """
+  Returns `true` when `socket_or_pid` is backed by a `PhoenixWebTransport`
+  session, and `false` for WebSocket, LongPoll, disconnected dead-render
+  LiveView sockets, or arbitrary values.
+
+  Accepts a `%Phoenix.Socket{}`, a `%Phoenix.LiveView.Socket{}`, or a raw
+  transport `pid()`.
+  """
+  @spec webtransport?(map() | pid() | term()) :: boolean()
+  def webtransport?(%{transport: :webtransport}), do: true
+  def webtransport?(%{transport: transport}) when not is_nil(transport), do: false
+  def webtransport?(%{transport_pid: pid}) when is_pid(pid), do: session_process?(pid)
+  def webtransport?(pid) when is_pid(pid), do: session_process?(pid)
+  def webtransport?(_other), do: false
+
+  @doc """
+  Pushes a channel event over an unreliable RFC 9297 WebTransport datagram when
+  `socket` is connected over WebTransport, automatically falling back to
+  `Phoenix.Channel.push/3` when the client is on WebSocket or LongPoll.
+
+  Encodes the standard Phoenix V2 message frame
+  `[join_ref, nil, socket.topic, event, payload]` so `phoenix.js` dispatches it
+  directly to `channel.on(event, ...)` with zero client changes.
+
+  Options:
+    * `:fallback` — when `true` (default), falls back to `Phoenix.Channel.push/3`
+      for non-WebTransport sockets; set `false` to drop ephemeral messages when
+      not on WebTransport.
+    * `:type` — datagram frame type (`:text` default, or `:binary`).
+    * `:join_ref` — override the V2 `join_ref` field (defaults to `socket.join_ref`).
+  """
+  @spec push_datagram(Phoenix.Socket.t(), String.t(), map(), keyword()) :: :ok
+  def push_datagram(%Phoenix.Socket{} = socket, event, payload, opts \\ [])
+      when is_binary(event) and is_list(opts) do
+    if webtransport?(socket) and is_pid(socket.transport_pid) do
+      join_ref = Keyword.get(opts, :join_ref, socket.join_ref)
+      json = Phoenix.json_library().encode!([join_ref, nil, socket.topic, event, payload])
+      dgram_opts = opts |> Keyword.take([:type]) |> Keyword.put_new(:type, :text)
+      send_datagram(socket.transport_pid, json, dgram_opts)
+    else
+      if Keyword.get(opts, :fallback, true) do
+        Phoenix.Channel.push(socket, event, payload)
+      else
+        :ok
+      end
+    end
+  end
+
+  @doc """
+  Hot-reloads the TLS certificate and private key for a running WebTransport
+  listener or `PhoenixWebTransport.Supervisor` without restarting the UDP
+  socket or dropping existing sessions.
+
+  When called with no arguments, reloads the registered listener.
+  """
+  @spec reload_certs(GenServer.server() | nil) ::
+          {:ok, %{cert_hash: String.t(), changed?: boolean()}} | {:error, term()}
+  def reload_certs(target \\ nil)
+
+  def reload_certs(nil) do
+    case :persistent_term.get(@key, nil) do
+      nil ->
+        {:error, :not_running}
+
+      opts ->
+        case Keyword.get(opts, :listener) do
+          nil -> {:error, :not_running}
+          listener -> Listener.reload_certs(listener)
+        end
+    end
+  end
+
+  def reload_certs(target) do
+    case Supervisor.listener_pid(target) do
+      {:ok, listener_pid} -> Listener.reload_certs(listener_pid)
+      :error -> Listener.reload_certs(target)
+    end
+  end
+
   @doc "Returns runtime diagnostics for a live WebTransport session process."
   @spec session_info(GenServer.server()) :: {:ok, map()} | {:error, term()}
-  def session_info(session), do: QuicSession.session_info(session)
+  def session_info(session), do: Session.session_info(session)
 
   @doc "Returns QUIC path metrics (`srtt`, `cwnd`, `congested`, etc.) for a session."
   @spec path_stats(GenServer.server()) :: {:ok, map()} | {:error, term()}
-  def path_stats(session), do: QuicSession.path_stats(session)
+  def path_stats(session), do: Session.path_stats(session)
 
   @doc "Switches congestion control (`:bbr | :cubic | :newreno`) on a live session."
   @spec set_congestion_control(GenServer.server(), :bbr | :cubic | :newreno) ::
           :ok | {:error, term()}
   def set_congestion_control(session, algorithm) do
-    QuicSession.set_congestion_control(session, algorithm)
+    Session.set_congestion_control(session, algorithm)
   end
 
   @doc "Sets an opt-in send deadline (`timeout_ms`) on a lane or slot."
   @spec set_stream_deadline(GenServer.server(), non_neg_integer(), pos_integer(), keyword()) ::
           :ok | {:error, term()}
   def set_stream_deadline(session, lane_or_slot, timeout_ms, opts \\ []) do
-    QuicSession.set_stream_deadline(session, lane_or_slot, timeout_ms, opts)
+    Session.set_stream_deadline(session, lane_or_slot, timeout_ms, opts)
   end
 
   @doc "Sends an opt-in RFC 9297 unreliable datagram (with automatic lane-0 fallback)."
   @spec send_datagram(GenServer.server(), iodata(), keyword()) :: :ok
   def send_datagram(session, payload, opts \\ []) do
-    QuicSession.send_datagram(session, payload, opts)
+    Session.send_datagram(session, payload, opts)
+  end
+
+  defp session_process?(pid) when node(pid) == node() do
+    case :erlang.process_info(pid, {:dictionary, :"$initial_call"}) do
+      {{:dictionary, :"$initial_call"}, {Session, :init, 1}} -> true
+      _ -> false
+    end
+  end
+
+  defp session_process?(pid) do
+    match?({:ok, _}, session_info(pid))
+  catch
+    :exit, _ -> false
   end
 
   defp default_url(opts) do

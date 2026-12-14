@@ -16,6 +16,7 @@ defmodule WtDemoWeb.DemoLiveTest do
     {:ok, view, _html} = live(conn, "/demo?rows=3&heavy_ms=50&pulse_ms=50")
     send(view.pid, :pulse)
     send(view.pid, :heavy)
+    _ = :sys.get_state(view.pid)
     html = render(view)
     assert html =~ ~r/data-seq="[1-9]/
     assert html =~ ~r/data-tick="[1-9]/

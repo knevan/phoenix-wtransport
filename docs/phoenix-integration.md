@@ -86,6 +86,17 @@ upstream Phoenix or Bandit HTTP/3 support.
     `max_children` to `DynamicSupervisor`, `Quic.Listener` forwards it to `erlang_quic`'s
     `max_connections`, and `connection_handler` handles `{:error, reason}` without crashing
     the listener while emitting `[:phoenix_wtransport, :listener, :rejected]`.
+- **DX & Observability Helpers (2026-12-14 revision)**:
+  - **`PhoenixWebTransport.webtransport?/1` & `push_datagram/4`**: O(1) transport detection
+    (checking `socket.transport == :webtransport` or local `Quic.Session` `$initial_call`) and
+    single-call Phoenix V2 channel datagram pushing with automatic `Phoenix.Channel.push/3`
+    fallback on WebSocket/LongPoll.
+  - **`PhoenixWebTransport.LiveView`**: zero-compile-dep `on_mount` hook (`:verify_token` or
+    option list) and `verify_connect_token/2` that assign `:webtransport?` and verify signed
+    `PhoenixWebTransport.Token` credentials from `connect_params`.
+  - **`PhoenixWebTransport.Telemetry`**: LiveDashboard-ready `metrics/0` preset (using
+    host `:telemetry_metrics` when loaded) and `:telemetry_poller` `periodic_measurements/1`
+    emitting `[:phoenix_wtransport, :sessions]` and `[:phoenix_wtransport, :memory_budget]`.
 
 ## Trade-offs
 

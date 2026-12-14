@@ -887,3 +887,135 @@ test("opt-in statsThrottleMs coalesces per-frame onStats snapshots", async () =>
   assert.equal(snapshots[1].frames, 20)
   conn.close(1000, "done")
 })
+
+test("tracks bufferedAmount across pending control and upload writes and in WS fallback", async () => {
+  const controlGate = makeDeferred()
+  const uploadGate = makeDeferred()
+
+  const MockWT = makeMockWebTransportClass(wt => {
+    wt.createBidirectionalStream = async () => {
+      const idx = wt.bidiStreams.length
+      const gate = idx === 0 ? controlGate : uploadGate
+      const writes = []
+      const stream = {
+        writes,
+        writable: {
+          getWriter(){
+            return {
+              async write(chunk){
+                writes.push(chunk)
+                await gate.promise
+              }
+            }
+          },
+          async close(){}
+        }
+      }
+      wt.bidiStreams.push(stream)
+      return stream
+    }
+    wt.readyDeferred.resolve()
+  })
+  const MockWS = makeMockWebSocketClass()
+
+  const Transport = WebTransportTransport.configure({
+    wtUrl: "https://localhost:4433/live/webtransport",
+    uploadStreamThreshold: 8,
+    WebTransport: MockWT,
+    WebSocket: MockWS,
+    storage: makeMemoryStorage()
+  })
+
+  const conn = new Transport("wss://localhost/live/websocket")
+  await flushMicrotasks()
+  assert.equal(conn.bufferedAmount, 0)
+
+  // Small text frame -> 5-byte header + 5-byte payload = 10 bytes
+  conn.send("hello")
+  assert.equal(conn.bufferedAmount, 10)
+
+  // Large binary frame -> 5-byte header + 16-byte payload = 21 bytes on upload stream
+  conn.send(new Uint8Array(16))
+  assert.equal(conn.bufferedAmount, 31)
+
+  controlGate.resolve()
+  await flushMicrotasks()
+  assert.equal(conn.bufferedAmount, 21)
+
+  uploadGate.resolve()
+  await flushMicrotasks()
+  assert.equal(conn.bufferedAmount, 0)
+  conn.close(1000, "done")
+
+  // WebSocket fallback delegates bufferedAmount directly to the underlying WS instance.
+  const FallbackTransport = WebTransportTransport.configure({
+    wtUrl: "https://localhost:4433/live/webtransport",
+    WebTransport: undefined,
+    WebSocket: MockWS,
+    storage: makeMemoryStorage()
+  })
+  const wsConn = new FallbackTransport("wss://localhost/live/websocket")
+  const ws = MockWS.instances[MockWS.instances.length - 1]
+  ws.bufferedAmount = 4096
+  assert.equal(wsConn.bufferedAmount, 4096)
+  wsConn.close(1000, "done")
+})
+
+test("resetCooldownOnNetworkChange clears cooldown on online/connection change and detaches on close", async () => {
+  const listeners = new Map()
+  const origAdd = globalThis.addEventListener
+  const origRemove = globalThis.removeEventListener
+  globalThis.addEventListener = (type, fn) => {
+    const set = listeners.get(type) || new Set()
+    set.add(fn)
+    listeners.set(type, set)
+  }
+  globalThis.removeEventListener = (type, fn) => {
+    const set = listeners.get(type)
+    if(set){ set.delete(fn) }
+  }
+
+  try {
+    const storage = makeMemoryStorage()
+    const key = "wt:net_test_cooldown"
+    storage.setItem(key, String(Date.now() + 60_000))
+
+    const MockWS = makeMockWebSocketClass()
+    const Transport = WebTransportTransport.configure({
+      wtUrl: "https://localhost:4433/live/webtransport",
+      cooldownKey: key,
+      WebTransport: undefined,
+      WebSocket: MockWS,
+      storage
+    })
+
+    const conn = new Transport("wss://localhost/live/websocket")
+    assert.equal(listeners.get("online").size, 1)
+    assert.ok(storage.getItem(key) !== null)
+
+    // Simulate network recovery ("online" event) -> cooldown cleared immediately.
+    for(const fn of listeners.get("online")){ fn() }
+    assert.equal(storage.getItem(key), null)
+
+    // Closing must detach listener so repeated reconnects never leak.
+    MockWS.instances[0].triggerOpen()
+    MockWS.instances[0].triggerClose({code: 1000, reason: "", wasClean: true})
+    assert.equal(listeners.get("online").size, 0)
+
+    // Opt-out via resetCooldownOnNetworkChange: false attaches no listeners.
+    const NoResetTransport = WebTransportTransport.configure({
+      wtUrl: "https://localhost:4433/live/webtransport",
+      cooldownKey: key,
+      resetCooldownOnNetworkChange: false,
+      WebTransport: undefined,
+      WebSocket: MockWS,
+      storage
+    })
+    const conn2 = new NoResetTransport("wss://localhost/live/websocket")
+    assert.equal(listeners.get("online").size, 0)
+    conn2.close(1000, "done")
+  } finally {
+    globalThis.addEventListener = origAdd
+    globalThis.removeEventListener = origRemove
+  }
+})
