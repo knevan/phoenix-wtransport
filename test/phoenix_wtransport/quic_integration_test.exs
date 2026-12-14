@@ -630,7 +630,12 @@ defmodule PhoenixWebTransport.QuicIntegrationTest do
     send_client_frame(client1, sid1, :text, "still-alive")
     assert_receive {:socket_in, :text, "still-alive"}, 5_000
 
-    # 5) Corrupted file on disk returns {:error, _} without crashing or clobbering active cert B.
+    # 5) Mismatched cert/key pair (e.g. half-completed ACME rotation) is rejected
+    #    with {:error, :cert_key_mismatch} without clobbering active cert B.
+    write_pem_pair!(cert_path, key_path, cert_a_der, key_b)
+    assert {:error, :cert_key_mismatch} = PhoenixWebTransport.reload_certs(listener)
+
+    # 6) Corrupted file on disk returns {:error, _} without crashing or clobbering active cert B.
     File.write!(cert_path, "not-a-valid-pem")
     assert {:error, _reason} = PhoenixWebTransport.reload_certs(listener)
     assert Process.alive?(listener)

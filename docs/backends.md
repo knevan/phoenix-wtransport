@@ -70,8 +70,11 @@ Tracks the QUIC / HTTP/3 server backend decision, why the prototype `cowboy` + `
   - *Chosen*: `Quic.Listener` keeps active `{cert, cert_chain, key}` in a `read_concurrency: true`
     ETS table and supplies a default `sni_callback` in `quic_opts` (respecting any user-supplied
     `sni_callback`). `PhoenixWebTransport.reload_certs/1` (and optional periodic mtime/dev-cert
-    checking via `cert_reload_interval_ms`, default `60_000` ms) validates the new PEM/DER pair
-    before swapping the ETS entry and updating `:cert_hash` in `:persistent_term`, emitting
+    checking via `cert_reload_interval_ms`, default `60_000` ms) unwraps PKCS#8 `PrivateKeyInfo`
+    via `:public_key.pem_entry_decode/1` and cryptographically verifies that the private key
+    matches the leaf certificate's public key (`verify_cert_key_match/2`, returning
+    `{:error, :cert_key_mismatch}` on mismatched/half-rotated ACME files) before swapping the
+    ETS entry and updating `:cert_hash` in `:persistent_term`, emitting
     `[:phoenix_wtransport, :listener, :cert_reloaded]` without restarting the UDP socket or
     dropping active sessions.
   - *Rejected*: restarting `quic_h3` on cert renewal (drops all live QUIC connections and causes

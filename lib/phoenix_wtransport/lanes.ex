@@ -13,6 +13,7 @@ defmodule PhoenixWebTransport.Lanes do
 
   @control 0
 
+  @type urgency :: 1..7
   @type push ::
           {:text | :binary, iodata()}
           | {:datagram, iodata()}

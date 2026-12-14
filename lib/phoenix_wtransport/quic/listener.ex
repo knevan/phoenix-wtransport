@@ -454,13 +454,14 @@ defmodule PhoenixWebTransport.Quic.Listener do
   end
 
   # A PEM with several certificates (e.g. Let's Encrypt fullchain.pem) is
-  # served as leaf plus chain.
+  # served as leaf plus chain. Verifies cryptographically that the private key
+  # matches the leaf certificate's public key before activating or swapping it.
   defp safe_load_cert_and_key(certfile, keyfile) do
     with {:ok, cert_pem} <- File.read(certfile),
          {:ok, key_pem} <- File.read(keyfile),
          [cert_der | chain] <- decode_cert_chain(cert_pem),
          {:ok, key} <- decode_private_key(key_pem),
-         :ok <- validate_der_cert(cert_der) do
+         :ok <- verify_cert_key_match(cert_der, key) do
       {:ok, {cert_der, chain, key}}
     else
       [] -> {:error, :no_certificate}
@@ -475,14 +476,9 @@ defmodule PhoenixWebTransport.Quic.Listener do
 
   defp decode_private_key(key_pem) do
     case :public_key.pem_decode(key_pem) do
-      [{:PrivateKeyInfo, der, :not_encrypted}] ->
-        {:ok, :public_key.der_decode(:PrivateKeyInfo, der)}
-
-      [{:ECPrivateKey, der, :not_encrypted}] ->
-        {:ok, :public_key.der_decode(:ECPrivateKey, der)}
-
-      [{:RSAPrivateKey, der, :not_encrypted}] ->
-        {:ok, :public_key.der_decode(:RSAPrivateKey, der)}
+      [{type, _der, :not_encrypted} = entry]
+      when type in [:PrivateKeyInfo, :ECPrivateKey, :RSAPrivateKey] ->
+        {:ok, :public_key.pem_entry_decode(entry)}
 
       _ ->
         {:error, :invalid_private_key}
@@ -491,10 +487,26 @@ defmodule PhoenixWebTransport.Quic.Listener do
     _ -> {:error, :invalid_private_key}
   end
 
-  defp validate_der_cert(cert_der) do
-    _ = :public_key.pkix_decode_cert(cert_der, :otp)
-    :ok
+  defp verify_cert_key_match(cert_der, key) do
+    {:OTPCertificate, tbs, _sig_alg, _sig} = :public_key.pkix_decode_cert(cert_der, :otp)
+    {:OTPSubjectPublicKeyInfo, {:PublicKeyAlgorithm, _oid, params}, pub_key} = elem(tbs, 7)
+
+    {verify_key, digest} =
+      case pub_key do
+        {:ECPoint, _} -> {{pub_key, params}, :sha256}
+        {:RSAPublicKey, _, _} -> {pub_key, :sha256}
+        {:ed_pub, _, _} -> {pub_key, :none}
+      end
+
+    probe = "phoenix_wtransport_cert_key_check"
+    sig = :public_key.sign(probe, digest, key)
+
+    if :public_key.verify(probe, digest, sig, verify_key) do
+      :ok
+    else
+      {:error, :cert_key_mismatch}
+    end
   rescue
-    _ -> {:error, :invalid_certificate}
+    _ -> {:error, :cert_key_mismatch}
   end
 end

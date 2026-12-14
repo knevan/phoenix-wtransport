@@ -21,7 +21,7 @@ defmodule PhoenixWebTransport do
   @key {__MODULE__, :opts}
 
   @doc "Child specification delegating to `PhoenixWebTransport.Supervisor`."
-  @spec child_spec(keyword()) :: Supervisor.child_spec()
+  @spec child_spec(keyword()) :: Elixir.Supervisor.child_spec()
   def child_spec(opts) when is_list(opts) do
     Supervisor.child_spec(opts)
   end
