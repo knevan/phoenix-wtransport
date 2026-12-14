@@ -31,7 +31,8 @@ defmodule PhoenixWebTransport.LiveView do
                 required?: true,
                 max_age: 60}
 
-  Options:
+  ## Options
+
     * `:param` — key read from `connect_params` (default `"wt_token"`).
     * `:assign_to` — assign key populated with verified claims (default `:wt_claims`).
     * `:transport_assign` — assign key set to `PhoenixWebTransport.webtransport?(socket)`
@@ -56,7 +57,17 @@ defmodule PhoenixWebTransport.LiveView do
   @default_transport_assign :webtransport?
 
   @doc """
-  LiveView `on_mount/4` callback.
+  LiveView `on_mount/4` hook that detects WebTransport sockets and verifies
+  a short-lived `PhoenixWebTransport.Token` from `connect_params`.
+
+  Pass `:verify_token` for defaults or a keyword list of options documented in
+  the module `## Options` section.
+
+  ## Examples
+
+      on_mount {PhoenixWebTransport.LiveView, :verify_token}
+
+      on_mount {PhoenixWebTransport.LiveView, required?: true, max_age: 120}
   """
   @spec on_mount(:verify_token | keyword(), map(), map(), map()) ::
           {:cont, map()} | {:halt, map()}
@@ -83,7 +94,25 @@ defmodule PhoenixWebTransport.LiveView do
   Verifies the signed `PhoenixWebTransport.Token` from a connected LiveView
   socket's `connect_params`.
 
-  Returns `{:ok, claims}` or `{:error, :disconnected | :missing | :invalid | :expired}`.
+  Returns `{:ok, claims}` on success, `{:error, :disconnected}` on dead renders,
+  or `{:error, :missing | :invalid | :expired}` when verification fails.
+
+  ## Options
+
+    * `:param` — key read from `connect_params` (default `"wt_token"`).
+    * `:endpoint` — endpoint or secret context (defaults to `socket.endpoint`).
+    * `:salt` — custom `Phoenix.Token` salt.
+    * `:max_age` — maximum token age in seconds (default `60`).
+
+  ## Examples
+
+      def mount(_params, _session, socket) do
+        case PhoenixWebTransport.LiveView.verify_connect_token(socket) do
+          {:ok, %{"user_id" => user_id}} -> {:ok, assign(socket, :user_id, user_id)}
+          {:error, :disconnected} -> {:ok, assign(socket, :user_id, nil)}
+          {:error, _reason} -> {:ok, redirect(socket, to: "/login")}
+        end
+      end
   """
   @spec verify_connect_token(map(), keyword()) ::
           {:ok, term()} | {:error, :disconnected | :missing | :invalid | :expired}

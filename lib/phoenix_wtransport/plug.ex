@@ -1,49 +1,53 @@
 defmodule PhoenixWebTransport.Plug do
   @moduledoc """
-  Optional Phoenix Endpoint / Router `Plug` for HTTP/3 discovery and
+  Optional Phoenix Endpoint or Router `Plug` for HTTP/3 `Alt-Svc` discovery and
   cookie-less WebTransport session token minting.
 
-  Features:
-    * Advertises the active WebTransport/HTTP3 port via `Alt-Svc` headers
-    * Serves `POST /_wt/token` (configurable) using the browser's normal Plug
+  Browsers open WebTransport connections with `credentials: "omit"`, so Plug
+  session cookies are not sent on the HTTP/3 handshake. Mounting this plug:
+
+    * advertises the active WebTransport/HTTP3 port via `Alt-Svc` response headers
+    * serves `POST /_wt/token` (configurable) using the browser's normal HTTP
       session cookie to mint a short-lived signed `PhoenixWebTransport.Token`
-      without exposing raw cookies or tokens in query strings
-    * Enforces same-origin (`Sec-Fetch-Site` / `Origin`) and CSRF token
-      (`x-csrf-token` or `_csrf_token`) verification by default so mounting
-      this plug in `Endpoint` before `Router` remains safe against cross-site
-      token-minting attacks
+    * enforces same-origin (`Sec-Fetch-Site` / `Origin`) and CSRF
+      (`x-csrf-token` header or `_csrf_token` param) checks by default, returning
+      `403` with `cache-control: no-store` on failure
 
   ## Options
 
-    * `:token_path` - path serving token minting (default `"/\_wt/token"`,
-      `false`/`nil` disables)
-    * `:alt_svc` - `true` (uses registered listener port), integer port, raw
-      header string, or `false` (default `true`)
-    * `:alt_svc_max_age` - `Alt-Svc` `ma` seconds (default `86_400`)
-    * `:token_max_age` - minted `PhoenixWebTransport.Token` TTL in seconds
-      (default `60`)
-    * `:token_salt` - salt passed to `PhoenixWebTransport.Token.sign/3`
-    * `:methods` - allowed HTTP methods for `:token_path` (default `["POST"]`)
-    * `:claims` - `fn conn -> {:ok, map} | {:error, reason} end` or MFA
-    * `:require_auth` - reject empty sessions with `401` when `:claims` is not
-      provided (default `false`)
-    * `:check_origin` - `:same_origin` (default, validates `Sec-Fetch-Site` and
-      `Origin` against `conn` or `endpoint.config(:url)`), `false` to disable,
-      or any `PhoenixWebTransport.Origin` policy (`true`, origin list, `:conn`,
-      or MFA)
-    * `:verify_csrf` - `true` (default) validates `x-csrf-token` header or
-      `_csrf_token` param against the Plug session token via
-      `Plug.CSRFProtection`; `false` disables CSRF verification
+    * `:token_path` — path serving token minting (default `"/_wt/token"`; pass
+      `false` or `nil` to disable).
+    * `:alt_svc` — `true` (default, uses `PhoenixWebTransport.port/0`), integer
+      port, raw header string, or `false`.
+    * `:alt_svc_max_age` — `Alt-Svc` `ma` directive in seconds (default `86_400`).
+    * `:token_max_age` — minted `PhoenixWebTransport.Token` lifetime in seconds
+      (default `60`).
+    * `:token_salt` — salt passed to `PhoenixWebTransport.Token.sign/3` (default
+      `"phoenix_wtransport_connect"`).
+    * `:methods` — allowed HTTP methods for `:token_path` (default `["POST"]`).
+    * `:claims` — `fn conn -> {:ok, map} | {:error, reason} end` or `{mod, fun, args}`
+      extracting the claims map to sign from `conn`.
+    * `:require_auth` — rejects empty Plug sessions with `401` when `:claims` is
+      not provided (default `false`).
+    * `:check_origin` — `:same_origin` (default, validates `Sec-Fetch-Site` and
+      `Origin` against `conn` or `endpoint.config(:url)`), `false` to disable, or
+      any Phoenix `:check_origin` policy (`true`, list of origin patterns, `:conn`,
+      or `{mod, fun, args}` MFA).
+    * `:verify_csrf` — `true` (default) validates `x-csrf-token` header or
+      `_csrf_token` param via `Plug.CSRFProtection`; `false` disables CSRF checks.
 
   ## Example
 
-      # In MyAppWeb.Endpoint (after Plug.Session, before MyAppWeb.Router)
+      # In lib/my_app_web/endpoint.ex (after Plug.Session, before MyAppWeb.Router)
       plug PhoenixWebTransport.Plug,
         token_path: "/_wt/token",
         claims: fn conn ->
           case Plug.Conn.get_session(conn, :current_user_id) do
-            nil -> {:error, :unauthorized}
-            user_id -> {:ok, %{"user_id" => user_id, "live_socket_id" => Plug.Conn.get_session(conn, "live_socket_id")}}
+            nil ->
+              {:error, :unauthorized}
+
+            user_id ->
+              {:ok, %{"user_id" => user_id}}
           end
         end
   """

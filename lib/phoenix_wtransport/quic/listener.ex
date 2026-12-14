@@ -1,25 +1,7 @@
 defmodule PhoenixWebTransport.Quic.Listener do
-  @moduledoc """
-  WebTransport listener on `erlang_quic` (benoitc/erlang_quic), a pure Erlang
-  QUIC + HTTP/3 stack with zero native build dependencies.
+  @moduledoc false
 
-  erlang_quic ships the primitives WebTransport needs (extended CONNECT,
-  HTTP datagrams, claiming the WebTransport stream types, RFC 9218 stream
-  priority in its send path) and leaves the session protocol to a library.
-  This module starts the HTTP/3 server and spawns a
-  `PhoenixWebTransport.Quic.Session` per connection (either under
-  `session_supervisor` when run via `PhoenixWebTransport.Supervisor` or directly).
-
-  Options: `:endpoint`, `:socket` / `:sockets` / `:routes` (or auto-discovered
-  via `Endpoint.__sockets__/0`), `:path` (default `"/live"`), `:port` (default
-  4433, `0` for an ephemeral port), `:cert_dir` or `:certfile`/`:keyfile`,
-  `:check_origin`, `:connect_info`, `:auth_token`, `:max_lanes` (default 16),
-  `:max_frame_size`, `:max_in_buf_bytes`, `:max_client_streams`,
-  `:socket_backend` (`:gen_udp` default, or `:socket` for OTP `socket` NIF with
-  Linux GRO/GSO), `:quic_opts`, `:url`, `:enabled` (`false` skips the
-  listener), `:register` (default `true`), `:name`, `:server_name`,
-  `:session_supervisor`, `:registry`.
-  """
+  # Pure-Erlang erlang_quic HTTP/3 WebTransport listener started under PhoenixWebTransport.Supervisor.
 
   @behaviour PhoenixWebTransport.Backend
 

@@ -1,18 +1,8 @@
 defmodule PhoenixWebTransport.Frame do
-  @moduledoc """
-  Wire framing shared by the server session layer and the browser transport.
+  @moduledoc false
 
-  QUIC streams are byte streams, so every channel message is framed as
-
-      <<length::32, type::8, payload::binary-size(length - 1)>>
-
-  where `type` is `0` for a text (JSON) message, `1` for a binary one, and `2`
-  for a pre-join `:auth` frame (`base64url.bearer.phx.<token>`).
-  The 32-bit length covers the type byte and the payload.
-
-  Each server-initiated unidirectional stream starts with a 4-byte lane id
-  before its first frame; see `PhoenixWebTransport.Lanes`.
-  """
+  # Length-prefixed wire framing shared by the server session layer and browser transport:
+  # <<length::32, type::8, payload::binary-size(length - 1)>> (0=text, 1=binary, 2=auth).
 
   @text 0
   @binary 1

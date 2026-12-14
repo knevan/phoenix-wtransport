@@ -2,10 +2,10 @@ defmodule PhoenixWebTransport.LaneSerializer.ComponentsOnly do
   @moduledoc """
   `Phoenix.Socket.Serializer` variant of `PhoenixWebTransport.LaneSerializer`
   that splits independent `LiveComponent` deltas onto per-component lanes while
-  keeping all `stream/3` updates on control lane `0` (`split_streams: false`).
+  keeping all `stream/3` updates on control lane `0`.
 
-  Selected automatically by `PhoenixWebTransport.Router` when
-  `split_streams: false` is configured on a route or listener.
+  Selected automatically when `split_streams: false` is configured on
+  `PhoenixWebTransport.Supervisor` or an individual entry in `:sockets`.
   """
 
   @behaviour Phoenix.Socket.Serializer

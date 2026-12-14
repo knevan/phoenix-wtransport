@@ -1,20 +1,7 @@
 defmodule PhoenixWebTransport.MemoryBudget do
-  @moduledoc """
-  Process-wide cap on outbound parked bytes shared by every WebTransport session.
+  @moduledoc false
 
-  Per-session caps (`max_parked_bytes`, default 64 MiB) bound one connection, but
-  nothing stopped N stalled sessions from multiplying that bound by N: 100 wedged
-  sessions could pin 6.4 GB of reference-counted binaries and OOM the node. This
-  budget is the shared ceiling for the whole VM.
-
-  Reservations use a single `:atomics` slot so the per-frame send path stays
-  lock-free (no GenServer round-trip in the hot loop). A reservation is taken when
-  a frame is enqueued and released as its bytes leave the queue, so the counter
-  always reflects live parked bytes.
-
-  `nil` is accepted everywhere as "no shared budget configured", which keeps a
-  standalone listener (tests, one-off scripts) working unchanged.
-  """
+  # Lock-free :atomics process-wide cap on outbound parked bytes shared across sessions.
 
   @type t :: {reference(), pos_integer()}
 

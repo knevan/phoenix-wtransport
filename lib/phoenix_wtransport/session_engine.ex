@@ -1,21 +1,7 @@
 defmodule PhoenixWebTransport.SessionEngine do
-  @moduledoc """
-  Backend-agnostic WebTransport session state machine driving a
-  `Phoenix.Socket.Transport`.
+  @moduledoc false
 
-  `PhoenixWebTransport.Quic.Session` delegates routing, origin validation, dev
-  code reloading, `connect_info` & `auth_token` bridging, inbound frame
-  decoding, and outbound push/close normalization to this module.
-
-  Functions return `{engine, actions}` (or `{:ok | :error, ...}` on connect)
-  where `actions` are backend-neutral effect tuples:
-
-    * `{:push, lane, {:text | :binary, binary()}}`
-    * `{:push_barrier, 0, {:text, binary()}, [pos_integer()]}`
-    * `{:push_datagram, {:text | :binary, binary()}}`
-    * `:drain_session`
-    * `{:close_session, close_code :: non_neg_integer(), reason :: binary()}`
-  """
+  # Backend-agnostic WebTransport session state machine driving Phoenix.Socket.Transport.
 
   alias PhoenixWebTransport.{ConnectInfo, Frame, Lanes, Origin, Router}
 

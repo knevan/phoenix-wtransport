@@ -1,17 +1,8 @@
 defmodule PhoenixWebTransport.LaneScheduler do
-  @moduledoc """
-  Per-session outbound lane scheduler providing:
+  @moduledoc false
 
-    * O(1) `:queue` buffering per lane slot with incremental byte accounting
-    * Configurable global (`max_parked_bytes`) and per-lane (`max_lane_bytes`)
-      memory caps with frame-safe `:reset_lane | :drop_oldest | :close_session`
-      overflow policies
-    * Strict priority-ordered / shortest-remaining-first drain (`0` control
-      first, then `{urgency, pending_bytes, slot}` ascending)
-    * 3-tier slot isolation (`:control`, `:small`, `:bulk`) using payload-size
-      EMA with sticky slot pinning and idle-safe reclamation so small
-      interactive components never collide into heavy component streams
-  """
+  # Per-session outbound lane scheduler with O(1) :queue buffering, memory caps,
+  # shortest-remaining-first drain order, and 3-tier (:control/:small/:bulk) isolation.
 
   alias PhoenixWebTransport.Lanes
 

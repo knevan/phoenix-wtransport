@@ -1,18 +1,7 @@
 defmodule PhoenixWebTransport.Router do
-  @moduledoc """
-  Introspects `Endpoint.__sockets__/0` (plus explicit `:sockets` / `:socket`
-  configuration) and routes incoming WebTransport `CONNECT` requests across one
-  or more Phoenix sockets sharing a single UDP listener.
+  @moduledoc false
 
-  Features:
-    * `Endpoint.__sockets__/0` introspection (`websocket` and optional `webtransport`
-      options, skipping `Phoenix.LiveReloader.Socket` by default)
-    * Multi-socket mounting on one listener (e.g. `"/live"` and `"/socket"`)
-    * Exact, parameter (`"/tenant/:org/live"`), and glob (`"/room/*rest"`) path
-      matching matching `Plug.Router` semantics while accepting both the mount
-      path (`/live`) and the transport suffix (`/live/webtransport`)
-    * Dev `Phoenix.CodeReloader.reload/1` execution parity on upgrade
-  """
+  # Introspects Endpoint.__sockets__/0 and matches incoming WebTransport CONNECT paths.
 
   alias PhoenixWebTransport.{LaneSerializer, Origin}
   alias PhoenixWebTransport.LaneSerializer.ComponentsOnly

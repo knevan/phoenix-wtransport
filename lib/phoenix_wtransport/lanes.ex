@@ -1,15 +1,8 @@
 defmodule PhoenixWebTransport.Lanes do
-  @moduledoc """
-  Lane bookkeeping shared between `LaneSerializer`, `SessionEngine`, and
-  `Quic.Session`.
+  @moduledoc false
 
-  A push from the Phoenix socket is one of:
-    * `{:text | :binary, iodata}` (or list of pushes) routed to control lane `0`
-    * A lane container (`"L"` or causal-barrier `"B"`) produced by
-      `PhoenixWebTransport.LaneSerializer`
-    * `{:datagram, iodata}` or `{:datagram, :text | :binary, iodata}` for
-      opt-in RFC 9297 unreliable datagrams
-  """
+  # Internal lane framing, causal barrier, and datagram helpers shared between
+  # LaneSerializer, SessionEngine, and Quic.Session.
 
   @control 0
 

@@ -1,21 +1,7 @@
 defmodule PhoenixWebTransport.ConnectInfo do
-  @moduledoc """
-  Extracts `connect_info` and `auth_token` credentials for `Phoenix.Socket.Transport`
-  with full parity for non-cookie HTTP/3 WebTransport `CONNECT` upgrades.
+  @moduledoc false
 
-  Supported `:connect_info` keys:
-    * `:peer_data` - `%{address: ip, port: port, ssl_cert: ...}`
-    * `:uri` - `%URI{scheme: "https", ...}` built from path, query, and `:authority`
-    * `:user_agent` - value of `"user-agent"` header
-    * `:x_headers` - all request headers starting with `"x-"` (lowercased names)
-    * `:trace_context_headers` - `"traceparent"` / `"tracestate"` headers
-    * `:auth_token` - decoded token from `wt-protocol` / `sec-websocket-protocol`
-      header or a pre-join `:auth` frame (`base64url.bearer.phx.<token>`)
-    * `{:session, _}` - always `%{}` on WebTransport (`credentials: "omit"` omits
-      cookies, and `Phoenix.LiveView.Channel` rejects `%{session: nil}` as stale;
-      use `PhoenixWebTransport.Token` + `PhoenixWebTransport.Plug` for session claims)
-    * `{key, val}` - arbitrary custom key/value pairs passed through unchanged
-  """
+  # Extracts connect_info and auth_token credentials for Phoenix.Socket.Transport.
 
   @auth_token_prefix "base64url.bearer.phx."
 

@@ -1,9 +1,7 @@
 defmodule PhoenixWebTransport.Backend do
-  @moduledoc """
-  Contract for WebTransport server listener backends.
+  @moduledoc false
 
-  Defaults to `PhoenixWebTransport.Quic.Listener` (`erlang_quic`).
-  """
+  # Internal contract for WebTransport listener backends (defaults to Quic.Listener).
 
   alias PhoenixWebTransport.Quic.Listener
 

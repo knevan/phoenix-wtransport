@@ -30,17 +30,17 @@ the standard `phoenix.js` socket contract, without patching `phoenix`,
   container updates onto dedicated lanes (opt out of stream splitting via
   `split_streams: false`) while keeping control frames, root diffs, new/reset
   components, replies, joins, and heartbeats on lane `0`.
-- **3-tier lane isolation & shortest-first scheduling (`PhoenixWebTransport.LaneScheduler`)**:
+- **3-tier lane isolation & shortest-first scheduling**:
   isolates control (`0`), small interactive components (`< 4 KiB` EMA), and bulk
   components across bounded stream slots with O(1) `:queue` buffering, RFC 9218
   stream urgency, congestion-aware watermark pacing, per-lane/session/listener
-  memory bounds (`PhoenixWebTransport.MemoryBudget`), and lightweight causal
-  barriers for mixed `push_event` / teardown diffs.
-- **Zero-patch Phoenix coexistence (`PhoenixWebTransport.Supervisor` & `Router`)**:
+  memory bounds, and lightweight causal barriers for mixed `push_event` /
+  teardown diffs.
+- **Zero-patch Phoenix coexistence (`PhoenixWebTransport.Supervisor`)**:
   runs beside Bandit or Cowboy, auto-discovers `Endpoint.__sockets__/0` (plus
   explicit `:sockets` overrides), and mirrors `Phoenix.Socket.Transport`
   `check_origin`, `connect_info`, `3/4/5-tuple :stop` close codes, and graceful
-  shutdown draining (`PhoenixWebTransport.Drainer`).
+  batched shutdown draining.
 - **Cookie-less authentication bridging (`PhoenixWebTransport.Token`, `Plug`, & `LiveView`)**:
   browsers send WebTransport `CONNECT` without cookies (`credentials: "omit"`).
   `phoenix_wtransport` forwards `phoenix.js` `authToken` in a pre-join `:auth`
@@ -99,9 +99,9 @@ children = [
 ]
 ```
 
-By default, `PhoenixWebTransport.Router` inspects `MyAppWeb.Endpoint.__sockets__/0`
-(for example `/live` and `/socket`) and inherits `check_origin`, `connect_info`,
-and `auth_token` settings.
+By default, `PhoenixWebTransport.Supervisor` inspects
+`MyAppWeb.Endpoint.__sockets__/0` (for example `/live` and `/socket`) and
+inherits `check_origin`, `connect_info`, and `auth_token` settings.
 
 ### 2. Optional Endpoint Plug (`Alt-Svc` & `/_wt/token`)
 
@@ -166,8 +166,8 @@ browser                                     server
 Each server unidirectional stream starts with a 4-byte lane header (`<<lane::32>>`),
 followed by bounded length-prefixed frames (`<<len::32, type::8, payload>>`).
 Control and structural diffs stay on lane `0`; independent component deltas are
-isolated across lanes by `LaneScheduler` and dispatched in the browser directly
-into `phoenix.js`.
+isolated across lanes by the lane scheduler and dispatched in the browser
+directly into `phoenix.js`.
 
 ## Hosting & network notes
 

@@ -1,18 +1,7 @@
 defmodule PhoenixWebTransport.Origin do
-  @moduledoc """
-  Origin validation for WebTransport `CONNECT` upgrades, matching
-  `Phoenix.Socket.Transport.check_origin/5` semantics.
+  @moduledoc false
 
-  Supports:
-    * `false` - disables origin checking (useful for non-browser tests or CLI clients)
-    * `true` - checks against `endpoint.config(:url)[:host]`
-    * `list` of origin patterns (e.g. `["https://example.com", "//*.example.com:8443"]`)
-    * `:conn` - compares origin scheme/host/port against the request `:authority`
-    * `{module, function, args}` MFA tuple invoked as `apply(module, function, [origin_uri | args])`
-
-  When `opts[:check_origin]` is `nil` or omitted, defaults to
-  `endpoint.config(:check_origin)` if `endpoint` defines `config/1`, or `false`.
-  """
+  # Origin validation for WebTransport CONNECT upgrades matching Phoenix.Socket.Transport.check_origin/5.
 
   alias PhoenixWebTransport.ConnectInfo
 

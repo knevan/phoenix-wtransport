@@ -1,15 +1,7 @@
 defmodule PhoenixWebTransport.Drainer do
-  @moduledoc """
-  Graceful shutdown drainer started after the listener inside
-  `PhoenixWebTransport.Supervisor`.
+  @moduledoc false
 
-  Because OTP supervises children in reverse startup order on termination, this
-  process's `terminate/2` runs *before* the QUIC listener stops: it signals every
-  registered WebTransport session in batches (`:phoenix_wt_drain`), emits
-  `[:phoenix_wtransport, :drain]` telemetry, and waits for active sessions to
-  send `DRAIN_WEBTRANSPORT_SESSION` + `1012` close capsules within
-  `:drain_timeout`.
-  """
+  # Graceful shutdown drainer started after the listener inside PhoenixWebTransport.Supervisor.
 
   use GenServer
 

@@ -1,14 +1,7 @@
 defmodule PhoenixWebTransport.Quic.Session do
-  @moduledoc """
-  One WebTransport session on `erlang_quic`, driving a `Phoenix.Socket.Transport`
-  via `PhoenixWebTransport.SessionEngine` and `PhoenixWebTransport.LaneScheduler`.
+  @moduledoc false
 
-  The process is the HTTP/3 connection's owner, so it receives the extended
-  CONNECT request, the claimed WebTransport streams, datagrams, and the CONNECT
-  stream's capsules. It is also the Phoenix transport pid, so channel pushes
-  arrive here as messages and go out on QUIC streams, one per lane slot, with
-  RFC 9218 urgency caching and congestion-aware watermark pacing.
-  """
+  # Per-connection erlang_quic WebTransport session process bridging HTTP/3 streams and Phoenix.Socket.Transport.
 
   use GenServer
 

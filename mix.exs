@@ -53,13 +53,14 @@ defmodule PhoenixWebTransport.MixProject do
     [
       main: "readme",
       source_ref: "v#{@version}",
+      skip_undefined_reference_warnings_on: ["CHANGELOG.md"],
       extras: [
-        "README.md",
-        "CHANGELOG.md",
-        "LICENSE"
+        "README.md": [title: "Overview"],
+        "CHANGELOG.md": [title: "Changelog"],
+        LICENSE: [title: "License"]
       ],
       groups_for_modules: [
-        "Public API & Phoenix Integration": [
+        "Core and Phoenix Integration": [
           PhoenixWebTransport,
           PhoenixWebTransport.Supervisor,
           PhoenixWebTransport.Plug,
@@ -67,26 +68,10 @@ defmodule PhoenixWebTransport.MixProject do
           PhoenixWebTransport.LiveView,
           PhoenixWebTransport.Telemetry
         ],
-        "Lane Serialization & Scheduling": [
+        "Serialization and Certificates": [
           PhoenixWebTransport.LaneSerializer,
           PhoenixWebTransport.LaneSerializer.ComponentsOnly,
-          PhoenixWebTransport.Lanes,
-          PhoenixWebTransport.LaneScheduler,
-          PhoenixWebTransport.MemoryBudget
-        ],
-        "Protocol Core & Routing": [
-          PhoenixWebTransport.SessionEngine,
-          PhoenixWebTransport.Frame,
-          PhoenixWebTransport.Router,
-          PhoenixWebTransport.Origin,
-          PhoenixWebTransport.ConnectInfo,
-          PhoenixWebTransport.Drainer,
           PhoenixWebTransport.Cert
-        ],
-        "QUIC Backend (erlang_quic)": [
-          PhoenixWebTransport.Backend,
-          PhoenixWebTransport.Quic.Listener,
-          PhoenixWebTransport.Quic.Session
         ]
       ]
     ]
@@ -96,7 +81,8 @@ defmodule PhoenixWebTransport.MixProject do
     [
       licenses: ["Apache-2.0"],
       links: %{"GitHub" => @source_url},
-      files: ~w(lib assets/js package.json mix.exs README.md CHANGELOG.md LICENSE)
+      files: ~w(lib assets/js package.json mix.exs README.md CHANGELOG.md LICENSE),
+      exclude_patterns: ["AGENTS.md"]
     ]
   end
 end

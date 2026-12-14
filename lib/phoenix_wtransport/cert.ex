@@ -1,16 +1,16 @@
 defmodule PhoenixWebTransport.Cert do
   @moduledoc """
-  Development certificate for the WebTransport listener.
+  Pure-OTP development certificate generator for local WebTransport testing.
 
-  Chrome only accepts a self-signed certificate through the
-  `serverCertificateHashes` option, and that option requires an ECDSA P-256
-  key and a validity window of at most 14 days. A `mix phx.gen.cert` RSA
-  certificate is rejected, so this module generates its own 13-day ECDSA P-256
-  cert directly in pure Erlang (`:public_key`) with zero external CLI
-  dependencies, and exposes the SHA-256 of the DER encoding for the page to pin.
+  Chromium only accepts self-signed WebTransport certificates through
+  `serverCertificateHashes`, which requires an ECDSA P-256 key and a validity
+  window of at most 14 days. Standard `mix phx.gen.cert` RSA certificates are
+  rejected, so this module generates a 13-day ECDSA P-256 self-signed
+  certificate directly with Erlang `:public_key` (no external `openssl` binary
+  required) and computes its SHA-256 DER fingerprint for the browser to pin.
 
-  Production deployments terminate QUIC with a publicly trusted certificate
-  and never use this module.
+  Production deployments should configure `:certfile` and `:keyfile` on
+  `PhoenixWebTransport.Supervisor` with a publicly trusted TLS certificate.
   """
 
   require Record
@@ -88,7 +88,17 @@ defmodule PhoenixWebTransport.Cert do
   @validity_days 13
   @max_age_days 12
 
-  @doc "Ensures a fresh cert/key pair exists in `dir` and returns their paths."
+  @doc """
+  Ensures a fresh 13-day ECDSA P-256 `cert.pem` and `key.pem` pair exists in
+  `dir` and returns `{cert_path, key_path}`.
+
+  Regenerates the pair automatically when missing, unreadable, malformed, or
+  older than 12 days (see `stale?/2`).
+
+  ## Examples
+
+      {certfile, keyfile} = PhoenixWebTransport.Cert.ensure!("priv/cert")
+  """
   @spec ensure!(Path.t()) :: {Path.t(), Path.t()}
   def ensure!(dir) do
     File.mkdir_p!(dir)
@@ -100,7 +110,7 @@ defmodule PhoenixWebTransport.Cert do
 
   @doc """
   Returns `true` when `cert_path`/`key_path` is missing, unreadable, malformed,
-  or older than the 12-day dev cert refresh threshold.
+  or older than the 12-day dev certificate refresh threshold.
   """
   @spec stale?(Path.t(), Path.t()) :: boolean()
   def stale?(cert, key) do
@@ -113,7 +123,14 @@ defmodule PhoenixWebTransport.Cert do
     end
   end
 
-  @doc "Lowercase hex SHA-256 of the certificate's DER bytes."
+  @doc """
+  Returns the lowercase hex SHA-256 fingerprint of the first certificate in a
+  PEM file.
+
+  ## Examples
+
+      hash = PhoenixWebTransport.Cert.hash_hex("priv/cert/cert.pem")
+  """
   @spec hash_hex(Path.t()) :: String.t()
   def hash_hex(cert_path) do
     cert_path
@@ -124,7 +141,7 @@ defmodule PhoenixWebTransport.Cert do
     |> hash_hex_der()
   end
 
-  @doc "Lowercase hex SHA-256 of a raw DER-encoded certificate binary."
+  @doc "Returns the lowercase hex SHA-256 fingerprint of a raw DER-encoded certificate."
   @spec hash_hex_der(binary()) :: String.t()
   def hash_hex_der(cert_der) when is_binary(cert_der) do
     :crypto.hash(:sha256, cert_der) |> Base.encode16(case: :lower)
@@ -132,7 +149,12 @@ defmodule PhoenixWebTransport.Cert do
 
   @doc """
   Generates an in-memory 13-day ECDSA P-256 self-signed DER certificate and
-  `ECPrivateKey` record suitable for localhost / loopback WebTransport dev servers.
+  `ECPrivateKey` record suitable for localhost / loopback WebTransport servers.
+
+  ## Options
+
+    * `:days` — certificate validity window in days (default `13`; browsers
+      reject `serverCertificateHashes` certs longer than 14 days).
   """
   @spec generate_keypair(keyword()) :: {binary(), tuple()}
   def generate_keypair(opts \\ []) do

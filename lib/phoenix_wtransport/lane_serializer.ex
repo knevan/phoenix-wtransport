@@ -1,40 +1,41 @@
 defmodule PhoenixWebTransport.LaneSerializer do
   @moduledoc """
-  A `Phoenix.Socket.Serializer` that splits one LiveView `diff` push into
-  several independently deliverable frames, one per updated `LiveComponent`
-  and (by default) one per pure `stream/3` container update.
+  `Phoenix.Socket.Serializer` that splits a LiveView `diff` push into
+  independently deliverable frames — one per updated `LiveComponent` and (by
+  default) one per pure Phoenix 1.8 `stream/3` container update.
 
-  The wire format of every frame is identical to the V2 JSON serializer, so
-  the browser side needs no changes beyond delivering frames from several
-  streams into the same `phoenix.js` socket. What changes is the *packaging*:
-  instead of one `{:socket_push, :text, json}` this serializer returns
+  Each emitted frame keeps the standard Phoenix V2 JSON payload, so `phoenix.js`
+  and `LiveSocket` require zero patches. Only the outer packaging changes: when
+  a diff can be split, `encode!/1` emits a binary lane container (`"L"` or
+  causal-barrier `"B"`) that the WebTransport session routes onto separate QUIC
+  streams.
 
-      {:socket_push, :binary, <<"L", count::16, (lane::32, len::32, json)*>>}
+  ## Configuration
 
-  (or tag `"B"` when the control lane carries a causal barrier), and the
-  transport maps each lane onto its own QUIC stream.
+  `PhoenixWebTransport.Supervisor` automatically installs this serializer for
+  WebTransport sockets without affecting your normal WebSocket serializer. To
+  keep `stream/3` updates on control lane `0` while still splitting
+  `LiveComponent` deltas, pass `split_streams: false` to
+  `PhoenixWebTransport.Supervisor` or use
+  `PhoenixWebTransport.LaneSerializer.ComponentsOnly`.
 
-  ## Which parts of a diff may travel alone
+  ## Which Parts of a Diff Travel Alone
 
-  1. **LiveComponent deltas**: a component diff in `c` that carries no `s`
-     (statics) key is a pure delta to a component the client already knows. It
-     depends on nothing else in the same message, so it goes on lane `cid`.
-  2. **Pure `stream/3` container updates** (enabled by default; disable with
-     `split_streams: false` or `PhoenixWebTransport.LaneSerializer.ComponentsOnly`):
+  1. **LiveComponent deltas**: a component diff in `c` carrying no `s` (statics)
+     key is a pure delta to a component the client already knows. It travels on
+     lane `cid`.
+  2. **Pure `stream/3` container updates** (disable via `split_streams: false`):
      a comprehension node carrying `:k`/`"k"` and `:stream`/`"stream"` without
-     `:s`/`"s"` (statics) — at the root or nested under plain dynamic slot
-     maps without ancestor `:s`, `:p` (shared templates), `:k`, or `:r` — is
-     extracted into its minimal valid path diff and routed to a deterministic
-     lane id in `0x4000_0000..0x7FFF_FFFF` (disjoint from component `cid`s).
-     If the same diff also introduces new/revived LiveComponents (`c` entries
-     with `s`), any stream referencing a component `cid` stays on lane 0 to
-     preserve component-definition ordering.
+     `:s`/`"s"` (statics) — at the root or nested under plain dynamic slot maps
+     without ancestor `:s`, `:p`, `:k`, or `:r` — is wrapped into its minimal
+     valid path diff and routed to a deterministic lane id in
+     `0x4000_0000..0x7FFF_FFFF` (disjoint from component `cid`s). If the same
+     diff also introduces new/revived components (`c` entries with `s`), any
+     stream referencing a component `cid` stays on lane `0`.
 
-  Everything else stays together on lane 0 (the control lane): root assigns,
-  new or reset components (they carry `s` and the root usually references
-  them), components that share statics with a sibling in the same diff (`s` is
-  a positive cid), newly mounted stream containers (carrying `s`), events,
-  title, replies, joins and heartbeats.
+  Everything else stays on lane `0` (control): root assigns, new or reset
+  components, shared-statics components, newly mounted stream containers,
+  events, title updates, replies, joins, and heartbeats.
   """
 
   @behaviour Phoenix.Socket.Serializer
@@ -63,6 +64,7 @@ defmodule PhoenixWebTransport.LaneSerializer do
   splitting via `split_streams: false`.
   """
   @spec encode!(Message.t() | Reply.t(), keyword()) :: {:socket_push, :text | :binary, iodata()}
+  def encode!(message_or_reply, opts)
   def encode!(%Reply{} = reply, _opts), do: V2.encode!(reply)
 
   def encode!(%Message{event: "diff", payload: %{} = payload} = msg, opts) when is_list(opts) do
@@ -91,10 +93,21 @@ defmodule PhoenixWebTransport.LaneSerializer do
   @doc """
   Splits a LiveView diff payload into `{control_payload, [{lane_id, diff_payload}]}`.
 
-  Options:
+  ## Options
+
     * `:split_streams` — when `true` (default), extracts pure `stream/3`
       container updates onto deterministic stream lanes in addition to
-      independent LiveComponent deltas.
+      independent `LiveComponent` deltas.
+
+  ## Examples
+
+      {control, lanes} =
+        PhoenixWebTransport.LaneSerializer.split_diff(%{
+          0 => "root",
+          c: %{1 => %{0 => "counter"}, 2 => %{s: ["<div>", "</div>"], 0 => "new"}}
+        })
+      # control => %{0 => "root", c: %{2 => %{s: ["<div>", "</div>"], 0 => "new"}}}
+      # lanes   => [{1, %{c: %{1 => %{0 => "counter"}}}}]
   """
   @spec split_diff(map(), keyword()) :: {map(), [{pos_integer(), map()}]}
   def split_diff(payload, opts \\ []) when is_map(payload) and is_list(opts) do
@@ -117,9 +130,8 @@ defmodule PhoenixWebTransport.LaneSerializer do
   end
 
   @doc """
-  Splits a diff payload into `{control_payload, [{cid, component_diff}]}`.
-
-  Exposed for tests and for the spec; see the moduledoc for the rule.
+  Splits independent `LiveComponent` deltas out of a diff payload, returning
+  `{control_payload, [{cid, component_diff}]}`.
   """
   @spec split_components(map()) :: {map(), [{integer() | binary(), map()}]}
   def split_components(payload) when is_map(payload) do
@@ -128,9 +140,13 @@ defmodule PhoenixWebTransport.LaneSerializer do
   end
 
   @doc """
-  Computes the deterministic lane id for a `stream/3` container at `path`
-  (list of integer dynamic slot indices) with LiveView stream reference
-  `stream_ref`.
+  Computes the deterministic lane id in `0x4000_0000..0x7FFF_FFFF` for a
+  `stream/3` container at `path` (dynamic slot index list) with LiveView
+  stream reference `stream_ref`.
+
+  ## Examples
+
+      lane_id = PhoenixWebTransport.LaneSerializer.stream_lane_id([2], "items")
   """
   @spec stream_lane_id([non_neg_integer()], term()) :: pos_integer()
   def stream_lane_id(path, stream_ref) when is_list(path) do
