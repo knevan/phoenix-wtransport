@@ -204,7 +204,7 @@ Then open `http://localhost:4000`.
 - [`bugnano/wtransport-elixir`](https://github.com/bugnano/wtransport-elixir) —
   Rustler/wtransport prior art for WebTransport in Elixir.
 - Original prototype architecture and protocol spec documented in
-  [`docs/SPEC.md`](docs/SPEC.md).
+  [`docs/SPEC.md`](https://github.com/knevan/phoenix-wtransport/blob/main/docs/SPEC.md).
 
 ## License
 

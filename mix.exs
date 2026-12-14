@@ -53,34 +53,10 @@ defmodule PhoenixWebTransport.MixProject do
     [
       main: "readme",
       source_ref: "v#{@version}",
-      skip_undefined_reference_warnings_on: [
-        "docs/backends.md",
-        "docs/phoenix-integration.md"
-      ],
       extras: [
         "README.md",
         "CHANGELOG.md",
-        "docs/SPEC.md",
-        "docs/backends.md",
-        "docs/phoenix-integration.md",
-        "docs/client-fallback.md",
-        "docs/scheduling-and-flow-control.md",
-        "docs/deferred-backlog.md",
         "LICENSE"
-      ],
-      groups_for_extras: [
-        Guides: [
-          "README.md",
-          "CHANGELOG.md"
-        ],
-        Architecture: [
-          "docs/SPEC.md",
-          "docs/backends.md",
-          "docs/phoenix-integration.md",
-          "docs/client-fallback.md",
-          "docs/scheduling-and-flow-control.md",
-          "docs/deferred-backlog.md"
-        ]
       ],
       groups_for_modules: [
         "Public API & Phoenix Integration": [
@@ -120,7 +96,7 @@ defmodule PhoenixWebTransport.MixProject do
     [
       licenses: ["Apache-2.0"],
       links: %{"GitHub" => @source_url},
-      files: ~w(lib assets/js package.json mix.exs README.md CHANGELOG.md LICENSE docs)
+      files: ~w(lib assets/js package.json mix.exs README.md CHANGELOG.md LICENSE)
     ]
   end
 end
