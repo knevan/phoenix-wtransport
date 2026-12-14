@@ -88,6 +88,7 @@ defmodule PhoenixWebTransport.Quic.Listener do
       PhoenixWebTransport.register(
         opts
         |> Keyword.put(:port, actual_port)
+        |> Keyword.put(:cert_hash, Cert.hash_hex_der(cert_der))
         |> Keyword.put_new(:dual_stack?, dual_stack?)
       )
     end

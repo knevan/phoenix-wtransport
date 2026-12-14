@@ -14,7 +14,38 @@ defmodule PhoenixWebTransport.Origin do
   `endpoint.config(:check_origin)` if `endpoint` defines `config/1`, or `false`.
   """
 
+  alias PhoenixWebTransport.ConnectInfo
+
   @type policy :: boolean() | [String.t()] | :conn | {module(), atom(), list()}
+  @type compiled_policy :: {:compiled, term()} | :dynamic
+
+  @doc """
+  Precompiles static `:check_origin` policies (explicit origin lists, `false`,
+  `:conn`, or MFA tuples) at route compilation time while keeping `nil` and
+  `true` dynamic so runtime `Endpoint.config_change/3` updates still apply.
+  """
+  @spec compile_static_policy(keyword()) :: compiled_policy()
+  def compile_static_policy(opts) when is_list(opts) do
+    case Keyword.get(opts, :check_origin) do
+      nil -> :dynamic
+      true -> :dynamic
+      configured -> {:compiled, normalize_policy!(configured)}
+    end
+  end
+
+  @doc """
+  Validates an `Origin` header using a precompiled policy from
+  `compile_static_policy/1`, falling back to `check/4` for dynamic policies.
+  """
+  @spec check_compiled(compiled_policy(), binary() | nil, module(), keyword(), map()) ::
+          :ok | {:error, 403, :origin_missing | {:origin_not_allowed, binary()}}
+  def check_compiled({:compiled, policy}, origin, endpoint, _opts, req_meta) do
+    do_check(policy, origin, endpoint, req_meta)
+  end
+
+  def check_compiled(:dynamic, origin, endpoint, opts, req_meta) do
+    check(origin, endpoint, opts, req_meta)
+  end
 
   @doc """
   Validates an `Origin` header binary against the resolved policy.
@@ -123,7 +154,7 @@ defmodule PhoenixWebTransport.Origin do
   defp request_host_port(req_meta) do
     authority =
       Map.get(req_meta, :authority) ||
-        find_header(Map.get(req_meta, :headers, []), ":authority")
+        find_authority(req_meta)
 
     parsed =
       case authority do
@@ -134,11 +165,12 @@ defmodule PhoenixWebTransport.Origin do
     {Map.get(req_meta, :host) || parsed.host, Map.get(req_meta, :port) || parsed.port}
   end
 
-  defp find_header(headers, name) do
-    Enum.find_value(headers, fn
-      {key, val} -> if String.downcase(key) == name, do: val
-      _ -> nil
-    end)
+  defp find_authority(%{normalized_headers?: true, headers: headers}) do
+    ConnectInfo.normalized_header_value(headers, ":authority")
+  end
+
+  defp find_authority(req_meta) do
+    ConnectInfo.header_value(Map.get(req_meta, :headers, []), ":authority")
   end
 
   defp endpoint_config(endpoint, key, default) do

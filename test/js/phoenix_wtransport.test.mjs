@@ -852,3 +852,38 @@ test("reassembles frames across 1-byte chunks, empty payloads, and non-canonical
   assert.equal(received.length, 4)
   assert.equal(received[3], '["1",null,"lv:phx-1","diff",{"e":[["ok",{}]]}]')
 })
+
+test("opt-in statsThrottleMs coalesces per-frame onStats snapshots", async () => {
+  const MockWT = makeMockWebTransportClass(wt => {
+    wt.readyDeferred.resolve()
+  })
+  const MockWS = makeMockWebSocketClass()
+  const snapshots = []
+
+  const Transport = WebTransportTransport.configure({
+    wtUrl: "https://localhost:4433/live/webtransport",
+    statsThrottleMs: 25,
+    WebTransport: MockWT,
+    WebSocket: MockWS,
+    storage: makeMemoryStorage(),
+    onStats: s => snapshots.push(s)
+  })
+
+  const conn = new Transport("wss://localhost/live/websocket")
+  await flushMicrotasks()
+  // open() emits immediately once
+  assert.equal(snapshots.length, 1)
+
+  const frames = []
+  for(let i = 0; i < 20; i++){
+    frames.push({type: 0, payload: `msg-${i}`})
+  }
+  await conn.readLane(makeReadableFromChunks([encodeServerLane(1, frames)]))
+  // Still coalesced until statsThrottleMs fires
+  assert.equal(snapshots.length, 1)
+
+  await new Promise(resolve => setTimeout(resolve, 40))
+  assert.equal(snapshots.length, 2)
+  assert.equal(snapshots[1].frames, 20)
+  conn.close(1000, "done")
+})

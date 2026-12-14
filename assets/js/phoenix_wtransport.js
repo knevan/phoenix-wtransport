@@ -167,6 +167,7 @@ export default class WebTransportTransport {
     this._uploadStreamThreshold = numberOr(config.uploadStreamThreshold, DEFAULT_UPLOAD_STREAM_THRESHOLD)
     this._barrierTimeoutMs = numberOr(config.barrierTimeoutMs, DEFAULT_BARRIER_TIMEOUT_MS)
     this._maxBarrierQueue = numberOr(config.maxBarrierQueue, DEFAULT_MAX_BARRIER_QUEUE)
+    this._statsThrottleMs = Math.max(0, numberOr(config.statsThrottleMs, 0))
     this._storage = config.storage !== undefined ? config.storage : safeSessionStorage()
 
     const urls = deriveUrls(endPoint, config, Boolean(this._authProtocol))
@@ -182,6 +183,8 @@ export default class WebTransportTransport {
     this._closedByClient = false
     this._attemptId = 0
     this._handshakeTimer = null
+    this._statsTimer = null
+    this._statsDirty = false
     this._ws = null
     this.transport = null
     this.control = null
@@ -306,7 +309,7 @@ export default class WebTransportTransport {
     this.readyState = OPEN
     this._clearCooldown()
     this._stats.reset("webtransport")
-    this._emitStats()
+    this._emitStats({immediate: true})
     this.onopen()
     this.readLanes(attemptId)
     this.readDatagrams(attemptId)
@@ -518,6 +521,7 @@ export default class WebTransportTransport {
   finish(info){
     if(this.readyState === CLOSED){ return }
     this._clearHandshakeTimer()
+    this._clearStatsTimer()
     this._clearBarriers()
     this.readyState = CLOSED
     const closeCode = info && info.closeCode !== undefined ? info.closeCode : 1000
@@ -528,6 +532,7 @@ export default class WebTransportTransport {
   fail(error){
     if(this.readyState === CLOSED){ return }
     this._clearHandshakeTimer()
+    this._clearStatsTimer()
     this._clearBarriers()
     this.readyState = CLOSED
     console.warn("[phoenix_wtransport] session failed:", error && (error.message || error), this.url)
@@ -681,7 +686,7 @@ export default class WebTransportTransport {
     this._stats.mode = "websocket"
     this._stats.fallbackReason = reason
     this.url = this.wsUrl
-    this._emitStats()
+    this._emitStats({immediate: true})
 
     if(typeof this._config.onFallback === "function"){
       try {
@@ -725,7 +730,7 @@ export default class WebTransportTransport {
       this.readyState = OPEN
       this._stats.reset("websocket")
       this._stats.fallbackReason = reason
-      this._emitStats()
+      this._emitStats({immediate: true})
       this.onopen()
     }
 
@@ -795,13 +800,38 @@ export default class WebTransportTransport {
     return this._uploadStreamPromise
   }
 
-  _emitStats(){
-    if(typeof this._config.onStats === "function"){
-      try {
-        this._config.onStats(this.getStats())
-      } catch(_e){
-        // User diagnostic hook errors must not break transport I/O.
-      }
+  _emitStats({immediate = false} = {}){
+    if(typeof this._config.onStats !== "function"){ return }
+    if(this._statsThrottleMs <= 0 || immediate){
+      this._clearStatsTimer()
+      this._invokeOnStats()
+      return
+    }
+    this._statsDirty = true
+    if(this._statsTimer === null){
+      this._statsTimer = setTimeout(() => {
+        this._statsTimer = null
+        if(this._statsDirty){
+          this._statsDirty = false
+          this._invokeOnStats()
+        }
+      }, this._statsThrottleMs)
+    }
+  }
+
+  _invokeOnStats(){
+    try {
+      this._config.onStats(this.getStats())
+    } catch(_e){
+      // User diagnostic hook errors must not break transport I/O.
+    }
+  }
+
+  _clearStatsTimer(){
+    this._statsDirty = false
+    if(this._statsTimer !== null){
+      clearTimeout(this._statsTimer)
+      this._statsTimer = null
     }
   }
 

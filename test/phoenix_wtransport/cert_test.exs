@@ -43,5 +43,10 @@ defmodule PhoenixWebTransport.CertTest do
     File.write!(cert_path, "not a pem")
     assert {^cert_path, ^key_path} = Cert.ensure!(dir)
     assert Cert.hash_hex(cert_path) != first_hash
+
+    [{:Certificate, der, :not_encrypted}] =
+      cert_path |> File.read!() |> :public_key.pem_decode()
+
+    assert Cert.hash_hex_der(der) == Cert.hash_hex(cert_path)
   end
 end

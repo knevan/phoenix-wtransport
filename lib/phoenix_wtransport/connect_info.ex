@@ -31,11 +31,21 @@ defmodule PhoenixWebTransport.ConnectInfo do
       header_value(headers, "wt-protocol") ||
         header_value(headers, "sec-websocket-protocol")
 
-    case raw do
-      nil -> :none
-      header -> extract_from_subprotocols(header)
-    end
+    extract_header_auth_value(raw)
   end
+
+  @doc false
+  @spec extract_normalized_header_auth_token(headers()) :: {:ok, binary()} | :none | :error
+  def extract_normalized_header_auth_token(headers) when is_list(headers) do
+    raw =
+      normalized_header_value(headers, "wt-protocol") ||
+        normalized_header_value(headers, "sec-websocket-protocol")
+
+    extract_header_auth_value(raw)
+  end
+
+  defp extract_header_auth_value(nil), do: :none
+  defp extract_header_auth_value(header), do: extract_from_subprotocols(header)
 
   @doc """
   Decodes an `auth_token` credential from either a `"base64url.bearer.phx.<b64>"`
@@ -66,12 +76,36 @@ defmodule PhoenixWebTransport.ConnectInfo do
   @spec build(map(), keyword(), binary() | nil) :: map()
   def build(req, socket_opts, auth_token \\ nil) when is_map(req) and is_list(socket_opts) do
     keys = effective_keys(socket_opts)
-    headers = Map.get(req, :headers, [])
+
+    headers =
+      if Map.get(req, :normalized_headers?, false) do
+        Map.get(req, :headers, [])
+      else
+        normalize_headers(Map.get(req, :headers, []))
+      end
 
     Enum.reduce(keys, %{}, fn key, acc ->
       {out_key, out_val} = resolve_key(key, req, headers, auth_token)
       Map.put(acc, out_key, out_val)
     end)
+  end
+
+  @doc "Normalizes header names to lowercase in a single pass."
+  @spec normalize_headers(headers()) :: headers()
+  def normalize_headers(headers) when is_list(headers) do
+    Enum.flat_map(headers, fn
+      {key, val} when is_binary(key) -> [{String.downcase(key), val}]
+      _ -> []
+    end)
+  end
+
+  @doc "Finds the first header value matching lowercase `name` on pre-normalized headers."
+  @spec normalized_header_value(headers(), binary()) :: binary() | nil
+  def normalized_header_value(headers, name) when is_list(headers) and is_binary(name) do
+    case List.keyfind(headers, name, 0) do
+      {^name, val} -> val
+      nil -> nil
+    end
   end
 
   @doc "Finds the first header value matching lowercase `name`."
@@ -101,18 +135,20 @@ defmodule PhoenixWebTransport.ConnectInfo do
     do: {:uri, build_uri(req, headers)}
 
   defp resolve_key(:user_agent, _req, headers, _auth_token),
-    do: {:user_agent, header_value(headers, "user-agent")}
+    do: {:user_agent, normalized_header_value(headers, "user-agent")}
 
   defp resolve_key(:x_headers, _req, headers, _auth_token),
-    do: {:x_headers, filter_headers(headers, &String.starts_with?(&1, "x-"))}
+    do: {:x_headers, filter_normalized_headers(headers, &String.starts_with?(&1, "x-"))}
 
   defp resolve_key(:trace_context_headers, _req, headers, _auth_token),
-    do: {:trace_context_headers, filter_headers(headers, &(&1 in ["traceparent", "tracestate"]))}
+    do:
+      {:trace_context_headers,
+       filter_normalized_headers(headers, &(&1 in ["traceparent", "tracestate"]))}
 
   defp resolve_key(:sec_websocket_headers, _req, headers, _auth_token),
     do:
       {:sec_websocket_headers,
-       filter_headers(headers, &String.starts_with?(&1, "sec-websocket-"))}
+       filter_normalized_headers(headers, &String.starts_with?(&1, "sec-websocket-"))}
 
   defp resolve_key(:auth_token, _req, _headers, auth_token),
     do: {:auth_token, auth_token}
@@ -124,8 +160,12 @@ defmodule PhoenixWebTransport.ConnectInfo do
     do: {key, val}
 
   defp build_uri(req, headers) do
-    raw_path = Map.get(req, :path, "/")
-    parsed_path = URI.parse(raw_path)
+    parsed_path =
+      case Map.get(req, :parsed_uri) do
+        %URI{} = uri -> uri
+        _ -> URI.parse(Map.get(req, :path, "/"))
+      end
+
     clean_path = parsed_path.path || "/"
     query = non_empty(Map.get(req, :query)) || non_empty(parsed_path.query)
     {host, port} = host_and_port(req, headers)
@@ -141,7 +181,7 @@ defmodule PhoenixWebTransport.ConnectInfo do
   end
 
   defp host_and_port(req, headers) do
-    authority = header_value(headers, ":authority")
+    authority = normalized_header_value(headers, ":authority")
 
     parsed =
       if is_binary(authority) and authority != "" do
@@ -153,15 +193,8 @@ defmodule PhoenixWebTransport.ConnectInfo do
     {Map.get(req, :host) || parsed.host, Map.get(req, :port) || parsed.port}
   end
 
-  defp filter_headers(headers, pred) do
-    Enum.flat_map(headers, fn
-      {key, val} ->
-        down = String.downcase(key)
-        if pred.(down), do: [{down, val}], else: []
-
-      _ ->
-        []
-    end)
+  defp filter_normalized_headers(headers, pred) do
+    Enum.filter(headers, fn {key, _val} -> pred.(key) end)
   end
 
   defp extract_from_subprotocols(header) do

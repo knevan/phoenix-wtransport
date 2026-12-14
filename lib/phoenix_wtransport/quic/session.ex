@@ -653,15 +653,15 @@ defmodule PhoenixWebTransport.Quic.Session do
     end
   end
 
-  defp try_send_datagram(h3, sid, wire) do
-    if safe_h3_datagrams_enabled?(h3) and byte_size(wire) <= safe_max_datagram_size(h3, sid) do
-      :quic_h3.send_datagram(h3, sid, wire) == :ok
-    else
-      false
-    end
+  defp try_send_datagram(h3, sid, wire) when byte_size(wire) <= 65_535 do
+    # `quic_h3:send_datagram/3` validates RFC 9297 enablement and live QUIC PMTU
+    # internally, avoiding 2 extra synchronous gen_statem calls and stale MTU caches.
+    :quic_h3.send_datagram(h3, sid, wire) == :ok
   catch
     :exit, _reason -> false
   end
+
+  defp try_send_datagram(_h3, _sid, _wire), do: false
 
   defp close_session(%{closing: true} = state, _code, _reason), do: state
 
@@ -685,7 +685,7 @@ defmodule PhoenixWebTransport.Quic.Session do
     %{
       state
       | engine: engine,
-        scheduler: LaneScheduler.new(max_lanes: state.scheduler.max_lanes),
+        scheduler: %{state.scheduler | queues: %{}, parked_bytes: 0},
         lanes: %{},
         last_urgency: %{},
         slot_seq: %{},
@@ -842,12 +842,11 @@ defmodule PhoenixWebTransport.Quic.Session do
             slot_seq: Map.update(state.slot_seq, outbound.target_slot, 1, &(&1 + 1))
         }
 
+        # `outbound.target_slot` was just enqueued with added_bytes > 0, so
+        # `map_size(scheduler.queues) > 1` means another slot also has parked data.
         check_watermark? =
           outbound.target_slot != 0 and
-            (outbound.tier == :bulk or
-               LaneScheduler.any_parked?(
-                 Map.update!(scheduler, :queues, &Map.delete(&1, outbound.target_slot))
-               ))
+            (outbound.tier == :bulk or map_size(scheduler.queues) > 1)
 
         drain_slot(state, outbound.target_slot, check_watermark?)
 

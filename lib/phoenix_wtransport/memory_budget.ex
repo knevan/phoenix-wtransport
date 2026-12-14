@@ -36,35 +36,38 @@ defmodule PhoenixWebTransport.MemoryBudget do
   def reserve({_ref, _max} = budget, 0), do: reserve_zero(budget)
 
   def reserve({ref, max}, bytes) when is_integer(bytes) and bytes > 0 do
-    case :atomics.get(ref, 1) do
-      current when current + bytes > max ->
-        :deny
-
-      current ->
-        case :atomics.compare_exchange(ref, 1, current, current + bytes) do
-          :ok -> :ok
-          _actual -> reserve({ref, max}, bytes)
-        end
-    end
+    reserve_cas(ref, max, bytes, :atomics.get(ref, 1))
   end
 
   @doc "Releases `bytes` previously reserved against `budget`."
   @spec release(t() | nil, non_neg_integer()) :: :ok
   def release(nil, _bytes), do: :ok
 
-  def release({ref, _max} = budget, bytes) when is_integer(bytes) and bytes > 0 do
+  def release({ref, _max}, bytes) when is_integer(bytes) and bytes > 0 do
     # Clamp at zero via CAS so concurrent reserve/release calls never drop updates
     # and an over-release cannot wrap the unsigned atomics slot.
-    current = :atomics.get(ref, 1)
+    release_cas(ref, bytes, :atomics.get(ref, 1))
+  end
+
+  def release({_ref, _max}, _bytes), do: :ok
+
+  defp reserve_cas(_ref, max, bytes, current) when current + bytes > max, do: :deny
+
+  defp reserve_cas(ref, max, bytes, current) do
+    case :atomics.compare_exchange(ref, 1, current, current + bytes) do
+      :ok -> :ok
+      actual -> reserve_cas(ref, max, bytes, actual)
+    end
+  end
+
+  defp release_cas(ref, bytes, current) do
     target = max(0, current - bytes)
 
     case :atomics.compare_exchange(ref, 1, current, target) do
       :ok -> :ok
-      _actual -> release(budget, bytes)
+      actual -> release_cas(ref, bytes, actual)
     end
   end
-
-  def release({_ref, _max}, _bytes), do: :ok
 
   @doc "Returns the reserved bytes, or `0` when no budget is configured."
   @spec used(t() | nil) :: non_neg_integer()

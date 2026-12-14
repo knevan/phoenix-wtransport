@@ -103,6 +103,8 @@ defmodule PhoenixWebTransport.LaneSerializer do
   defp lane_id?(cid) when is_binary(cid), do: match?({n, ""} when n > 0, Integer.parse(cid))
   defp lane_id?(_), do: false
 
+  defp barrier_needed?(control) when map_size(control) == 0, do: false
+
   defp barrier_needed?(control) do
     Enum.any?([:e, "e", :r, "r", :k, "k", :km, "km", :kc, "kc"], &Map.has_key?(control, &1))
   end

@@ -14,7 +14,7 @@ defmodule PhoenixWebTransport.Router do
     * Dev `Phoenix.CodeReloader.reload/1` execution parity on upgrade
   """
 
-  alias PhoenixWebTransport.LaneSerializer
+  alias PhoenixWebTransport.{LaneSerializer, Origin}
 
   @default_serializer [{LaneSerializer, "~> 2.0.0"}]
   @default_subpath "/webtransport"
@@ -28,6 +28,7 @@ defmodule PhoenixWebTransport.Router do
               pattern: [],
               subpath_segments: ["webtransport"],
               socket_opts: [],
+              compiled_origin: :dynamic,
               max_lanes: 16,
               max_frame_size: nil,
               max_in_buf_bytes: nil
@@ -50,13 +51,21 @@ defmodule PhoenixWebTransport.Router do
   end
 
   @doc """
-  Matches an incoming request path against compiled routes, returning
-  `{:ok, route, path_params}` or `:error`.
+  Matches an incoming request path (binary or pre-parsed `%URI{}`) against
+  compiled routes, returning `{:ok, route, path_params}` or `:error`.
   """
-  @spec match([route()], binary()) :: {:ok, route(), map()} | :error
+  @spec match([route()], binary() | URI.t()) :: {:ok, route(), map()} | :error
+  def match(routes, %URI{path: parsed_path}) when is_list(routes) do
+    match_parsed_path(routes, parsed_path || "/")
+  end
+
   def match(routes, raw_path) when is_list(routes) and is_binary(raw_path) do
     %URI{path: parsed_path} = URI.parse(raw_path)
-    segments = split_segments(parsed_path || "/")
+    match_parsed_path(routes, parsed_path || "/")
+  end
+
+  defp match_parsed_path(routes, path) do
+    segments = split_segments(path)
 
     Enum.find_value(routes, :error, fn route ->
       case match_route(route, segments) do
@@ -203,6 +212,7 @@ defmodule PhoenixWebTransport.Router do
       pattern: compile_pattern(mount_path),
       subpath_segments: split_segments(subpath),
       socket_opts: merged_socket_opts,
+      compiled_origin: Origin.compile_static_policy(merged_socket_opts),
       max_lanes: pick_opt(:max_lanes, route_opts, wt_ep_opts, base_opts, 16),
       max_frame_size: pick_opt(:max_frame_size, route_opts, wt_ep_opts, base_opts, nil),
       max_in_buf_bytes: pick_opt(:max_in_buf_bytes, route_opts, wt_ep_opts, base_opts, nil)

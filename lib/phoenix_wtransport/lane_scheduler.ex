@@ -267,9 +267,12 @@ defmodule PhoenixWebTransport.LaneScheduler do
   @spec drain_order(t()) :: [non_neg_integer()]
   def drain_order(%__MODULE__{queues: queues}) when map_size(queues) == 0, do: []
 
+  def drain_order(%__MODULE__{queues: queues}) when map_size(queues) == 1 do
+    Map.keys(queues)
+  end
+
   def drain_order(%__MODULE__{queues: queues}) do
-    {control, components} =
-      Enum.split_with(queues, fn {slot, _sq} -> slot == 0 end)
+    {control, components} = Map.pop(queues, 0)
 
     sorted_components =
       components
@@ -278,10 +281,7 @@ defmodule PhoenixWebTransport.LaneScheduler do
       end)
       |> Enum.map(&elem(&1, 0))
 
-    case control do
-      [{0, _sq}] -> [0 | sorted_components]
-      [] -> sorted_components
-    end
+    if control != nil, do: [0 | sorted_components], else: sorted_components
   end
 
   @doc "Clears all queued data for `slot` and decrements `parked_bytes`."

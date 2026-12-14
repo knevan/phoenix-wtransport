@@ -64,14 +64,22 @@ defmodule PhoenixWebTransport do
   @spec cert_hash() :: String.t() | nil
   def cert_hash do
     case :persistent_term.get(@key, nil) do
-      nil ->
-        nil
+      nil -> nil
+      opts -> cert_hash_from_opts(opts)
+    end
+  end
 
-      opts ->
-        case {Keyword.get(opts, :certfile), Keyword.get(opts, :cert_dir, "priv/cert")} do
-          {cert, _} when is_binary(cert) -> Cert.hash_hex(cert)
-          {nil, dir} -> dir |> Path.expand() |> Path.join("cert.pem") |> Cert.hash_hex()
-        end
+  defp cert_hash_from_opts(opts) do
+    case Keyword.get(opts, :cert_hash) do
+      hash when is_binary(hash) -> hash
+      nil -> cert_hash_from_disk(opts)
+    end
+  end
+
+  defp cert_hash_from_disk(opts) do
+    case {Keyword.get(opts, :certfile), Keyword.get(opts, :cert_dir, "priv/cert")} do
+      {cert, _} when is_binary(cert) -> Cert.hash_hex(cert)
+      {nil, dir} -> dir |> Path.expand() |> Path.join("cert.pem") |> Cert.hash_hex()
     end
   end
 

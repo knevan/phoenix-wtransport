@@ -122,19 +122,26 @@ defmodule PhoenixWebTransport.SessionEngine do
   """
   @spec connect(t(), connect_request()) :: {:ok, t()} | {:error, pos_integer(), term()}
   def connect(%__MODULE__{} = engine, req) when is_map(req) do
-    headers = Map.get(req, :headers, [])
-    protocol = Map.get(req, :protocol, ConnectInfo.header_value(headers, ":protocol"))
+    headers = ConnectInfo.normalize_headers(Map.get(req, :headers, []))
+    protocol = Map.get(req, :protocol, ConnectInfo.normalized_header_value(headers, ":protocol"))
     raw_path = Map.fetch!(req, :path)
-    %URI{query: parsed_query} = URI.parse(raw_path)
+    %URI{query: parsed_query} = parsed_uri = URI.parse(raw_path)
     query = Map.get(req, :query) || parsed_query || ""
 
+    req =
+      req
+      |> Map.put(:headers, headers)
+      |> Map.put(:normalized_headers?, true)
+      |> Map.put(:parsed_uri, parsed_uri)
+
     with :ok <- check_protocol(protocol),
-         {:ok, route, path_params} <- match_route(engine.routes, raw_path),
+         {:ok, route, path_params} <- match_route(engine.routes, parsed_uri),
          engine = apply_route(engine, route),
          :ok <- Router.maybe_code_reload(route.endpoint, route.socket_opts),
          :ok <-
-           Origin.check(
-             ConnectInfo.header_value(headers, "origin"),
+           Origin.check_compiled(
+             route.compiled_origin,
+             ConnectInfo.normalized_header_value(headers, "origin"),
              route.endpoint,
              route.socket_opts,
              req
@@ -322,19 +329,18 @@ defmodule PhoenixWebTransport.SessionEngine do
     }
   end
 
-  defp match_route(routes, raw_path) do
-    case Router.match(routes, raw_path) do
+  defp match_route(routes, %URI{path: parsed_path} = parsed_uri) do
+    case Router.match(routes, parsed_uri) do
       {:ok, route, params} ->
         {:ok, route, params}
 
       :error ->
-        %URI{path: parsed_path} = URI.parse(raw_path)
         {:error, 404, {:path, parsed_path || "/"}}
     end
   end
 
   defp resolve_header_auth(headers, params, socket_opts) do
-    case ConnectInfo.extract_header_auth_token(headers) do
+    case ConnectInfo.extract_normalized_header_auth_token(headers) do
       {:ok, token} ->
         {:ok, {:token, token}}
 

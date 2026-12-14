@@ -106,8 +106,13 @@ defmodule PhoenixWebTransport.Cert do
     |> :public_key.pem_decode()
     |> Enum.find(&match?({:Certificate, _, :not_encrypted}, &1))
     |> elem(1)
-    |> then(&:crypto.hash(:sha256, &1))
-    |> Base.encode16(case: :lower)
+    |> hash_hex_der()
+  end
+
+  @doc "Lowercase hex SHA-256 of a raw DER-encoded certificate binary."
+  @spec hash_hex_der(binary()) :: String.t()
+  def hash_hex_der(cert_der) when is_binary(cert_der) do
+    :crypto.hash(:sha256, cert_der) |> Base.encode16(case: :lower)
   end
 
   @doc """

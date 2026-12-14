@@ -96,4 +96,33 @@ defmodule PhoenixWebTransport.OriginTest do
       Origin.check("https://example.com", ConfiguredEndpoint, check_origin: ["not-a-uri"])
     end
   end
+
+  test "compile_static_policy/1 precompiles static allowlists and keeps nil/true dynamic" do
+    assert :dynamic == Origin.compile_static_policy([])
+    assert :dynamic == Origin.compile_static_policy(check_origin: true)
+
+    assert {:compiled, false} == Origin.compile_static_policy(check_origin: false)
+    assert {:compiled, :conn} == Origin.compile_static_policy(check_origin: :conn)
+
+    compiled = Origin.compile_static_policy(check_origin: ["https://*.example.com:8443"])
+    assert {:compiled, [{"https", "*.example.com", 8443}]} == compiled
+
+    assert :ok ==
+             Origin.check_compiled(
+               compiled,
+               "https://app.example.com:8443",
+               ConfiguredEndpoint,
+               [],
+               %{}
+             )
+
+    assert {:error, 403, {:origin_not_allowed, "https://evil.test"}} ==
+             Origin.check_compiled(
+               compiled,
+               "https://evil.test",
+               ConfiguredEndpoint,
+               [],
+               %{}
+             )
+  end
 end
