@@ -2,6 +2,7 @@ defmodule PhoenixWebTransport.RouterTest do
   use ExUnit.Case, async: true
 
   alias PhoenixWebTransport.{LaneSerializer, Router}
+  alias PhoenixWebTransport.LaneSerializer.ComponentsOnly
 
   defmodule FakeEndpoint do
     def __sockets__ do
@@ -94,5 +95,28 @@ defmodule PhoenixWebTransport.RouterTest do
 
     assert_received {:reloaded, FakeEndpoint}
     assert :ok == Router.maybe_code_reload(FakeEndpoint, code_reloader: false)
+  end
+
+  test "selects ComponentsOnly serializer when split_streams: false is configured" do
+    routes =
+      Router.compile(
+        endpoint: FakeEndpoint,
+        sockets: [
+          {"/live", LiveSocketMod, [split_streams: false]},
+          {"/tenant/:org/socket", TenantSocketMod, []}
+        ]
+      )
+
+    assert {:ok, live_route, %{}} = Router.match(routes, "/live")
+    assert live_route.socket_opts[:serializer] == [{ComponentsOnly, "~> 2.0.0"}]
+
+    assert {:ok, tenant_route, %{"org" => "acme"}} =
+             Router.match(routes, "/tenant/acme/socket/wt")
+
+    assert tenant_route.socket_opts[:serializer] == [{LaneSerializer, "~> 2.0.0"}]
+
+    base_disabled = Router.compile(endpoint: FakeEndpoint, split_streams: false)
+    assert {:ok, route, %{}} = Router.match(base_disabled, "/live")
+    assert route.socket_opts[:serializer] == [{ComponentsOnly, "~> 2.0.0"}]
   end
 end

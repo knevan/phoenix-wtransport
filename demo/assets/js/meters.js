@@ -83,8 +83,11 @@ export const hooks = {
 
   HeavyMeter: {
     updated(){
-      const sentAt = parseInt(this.el.dataset.sentAt, 10)
-      record(heavy, Date.now() - sentAt)
+      const raw = this.el.dataset.sentAt || this.el.lastElementChild?.dataset?.sentAt
+      const sentAt = parseInt(raw, 10)
+      if(!Number.isNaN(sentAt)){
+        record(heavy, Date.now() - sentAt)
+      }
     }
   },
 

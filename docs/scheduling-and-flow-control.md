@@ -165,6 +165,44 @@ isolates slow consumers, handles cross-lane ordering, and exposes fine-grained Q
       control, drain, `:drop_oldest`, `:reset_lane` delta, `send_data` failure, `close_session`,
       and `terminate`).
 
+- **2026-12-14 — Phoenix 1.8 `stream/3` container lane isolation (Level 1)**:
+  - *Why*: Phoenix 1.8's LiveView guidance prefers function components + `stream/3` over
+    stateful `LiveComponent`s. Previously `LaneSerializer` only split `c` (`LiveComponent`)
+    deltas, so a Phoenix 1.8 LiveView with a large `@streams.rows` table sent every stream diff
+    over control lane `0` and suffered the same head-of-line blocking as WebSocket.
+  - *Chosen*: Level 1 per-`stream/3` container isolation in `PhoenixWebTransport.LaneSerializer`:
+    1. Walk plain dynamic slot maps (numeric slot keys `0, 1, ...` / `"0", "1", ...`) from the
+       root diff without descending into any ancestor carrying `:s`/`"s"` (new statics),
+       `:p`/`"p"` (ancestor-shared templates), `:k`/`"k"` (keyed comprehension), or child
+       `:r`/`"r"` (root marker; top-level `:r` is a reply map and remains allowed).
+    2. Extract pure stream nodes (`%{k: map, stream: [ref, inserts, deletes | _]}` with no
+       `:s`/`"s"`). Self-contained `:p` templates on the stream node itself are allowed because
+       `Rendered.mergeKeyed` + `comprehensionToBuffer` copy, resolve, and delete them per patch.
+    3. When the same diff introduces new/revived `LiveComponent`s (`c` entries with `:s` kept on
+       lane `0`), inspect `k` for integer `cid` references at numeric slots and keep referencing
+       streams on lane `0` so `Rendered.recursiveCIDToString` can never race a missing component
+       definition (O(1) skipped when there are no dependent components).
+    4. Route each extracted stream container to a deterministic lane id in the disjoint high
+       namespace `0x4000_0000 + :erlang.phash2({int_path, to_string(ref)}, 0x3FFF_FFFF)`
+       (`0x4000_0000..0x7FFF_FFFF`), wrapped in its minimal path diff (`%{slot => ...}`), with
+       empty intermediate maps pruned from the control payload. Existing 3-tier `LaneScheduler`
+       slot pinning preserves strict FIFO order per stream (including `reset: true` followed by
+       inserts), and existing `"B"` causal barriers fire automatically when control carries `:e`,
+       `:r`, or `:k`.
+    5. Provide opt-out via `split_streams: false` on `PhoenixWebTransport.Router` (selecting
+       `PhoenixWebTransport.LaneSerializer.ComponentsOnly`) or `LaneSerializer.encode!/2`.
+  - *Rejected*:
+    - **Level 2 intra-stream insert sub-chunking**: deferred (`docs/deferred-backlog.md` #2)
+      because splitting one `stream/3` batch across multiple patches breaks DOM atomicity
+      (`at: 0` vs `-1`, `limit`, hook `mounted()` timing, `only:block` flicker).
+    - **Sharing the component `cid` lane namespace**: rejected because stream lanes could collide
+      with LiveComponent `cid`s and corrupt sticky tier pinning.
+  - *Guards*: unit coverage in `test/phoenix_wtransport/lane_serializer_test.exs`, router opt-out
+    in `test/phoenix_wtransport/router_test.exs`, real `erlang_quic` stream + causal barrier
+    round-trip in `test/phoenix_wtransport/quic_integration_test.exs`, and real
+    `Phoenix.LiveView.Diff` merge-order invariance + `mode=stream` showcase tests in
+    `demo/test/wt_demo_web/stream_lane_serializer_test.exs` and `demo_live_test.exs`.
+
 - **2026-12-03 — `erlang_quic 3.3.2` IPC, flow-control, and deadline review**:
   - Audited `quic_connection.erl` and `quic_h3_connection.erl`: confirmed `set_stream_priority/4`
     and `get_send_queue_info/1` are synchronous `gen_statem:call` IPCs (so `Quic.Session` must

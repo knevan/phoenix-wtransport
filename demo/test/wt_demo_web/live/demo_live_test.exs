@@ -21,6 +21,23 @@ defmodule WtDemoWeb.DemoLiveTest do
     assert html =~ ~r/data-tick="[1-9]/
   end
 
+  test "stream mode renders Phoenix 1.8 stream/3 rows without LiveComponents", %{conn: conn} do
+    {:ok, view, html} =
+      live(conn, "/demo?transport=wt&mode=stream&rows=4&heavy_ms=100&pulse_ms=50")
+
+    assert html =~ "WebTransport · dedicated QUIC lane per stream/3"
+    assert has_element?(view, "#pulse[phx-hook=LatencyMeter]")
+    assert has_element?(view, "#heavy-stream-rows[phx-update=stream][phx-hook=HeavyMeter]")
+    assert has_element?(view, "#rows-1")
+    assert has_element?(view, "#rows-4")
+
+    send(view.pid, :pulse)
+    send(view.pid, :heavy)
+    updated_html = render(view)
+    assert updated_html =~ ~r/data-seq="[1-9]/
+    assert has_element?(view, "#rows-1")
+  end
+
   test "compare page embeds one frame per transport", %{conn: conn} do
     {:ok, _view, html} = live(conn, "/?rows=100")
     assert html =~ "/demo?transport=ws&amp;"

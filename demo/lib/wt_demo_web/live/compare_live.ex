@@ -17,6 +17,7 @@ defmodule WtDemoWeb.CompareLive do
   @impl true
   def handle_params(params, _uri, socket) do
     form = %{
+      "mode" => if(params["mode"] == "stream", do: "stream", else: "components"),
       "rows" => params["rows"] || "3000",
       "heavy_ms" => params["heavy_ms"] || "400",
       "pulse_ms" => params["pulse_ms"] || "100"
@@ -27,7 +28,7 @@ defmodule WtDemoWeb.CompareLive do
 
   @impl true
   def handle_event("apply", params, socket) do
-    query = Map.take(params, ["rows", "heavy_ms", "pulse_ms"])
+    query = Map.take(params, ["mode", "rows", "heavy_ms", "pulse_ms"])
     {:noreply, push_patch(socket, to: ~p"/?#{query}")}
   end
 
@@ -44,7 +45,19 @@ defmodule WtDemoWeb.CompareLive do
         </p>
       </header>
 
-      <.form for={@form} phx-submit="apply" class="flex flex-wrap items-end gap-3">
+      <.form for={@form} id="compare-form" phx-submit="apply" class="flex flex-wrap items-end gap-3">
+        <label class="form-control">
+          <span class="label-text">mode</span>
+          <select name="mode" class="select select-bordered select-sm">
+            <option value="components" selected={@form[:mode].value == "components"}>
+              LiveComponents
+            </option>
+            <option value="stream" selected={@form[:mode].value == "stream"}>
+              Phoenix 1.8 stream/3
+            </option>
+          </select>
+        </label>
+
         <label class="form-control">
           <span class="label-text">rows</span>
           <input

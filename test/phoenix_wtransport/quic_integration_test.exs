@@ -1,7 +1,7 @@
 defmodule PhoenixWebTransport.QuicIntegrationTest do
   use ExUnit.Case, async: false
 
-  alias PhoenixWebTransport.{Cert, Frame, Lanes, LaneSerializer, MemoryBudget}
+  alias PhoenixWebTransport.{Cert, Frame, Lanes, LaneScheduler, LaneSerializer, MemoryBudget}
   alias PhoenixWebTransport.Quic.Listener
 
   defmodule TestSocket do
@@ -88,6 +88,27 @@ defmodule PhoenixWebTransport.QuicIntegrationTest do
         topic: "lv:phx-1",
         event: "diff",
         payload: %{e: [["flash", %{ok: true}]], c: %{1 => %{0 => "updated"}}},
+        join_ref: "1",
+        ref: nil
+      }
+
+      {:socket_push, :binary, container} = LaneSerializer.encode!(msg)
+      {:reply, :ok, {:binary, container}, state}
+    end
+
+    def handle_in({"stream_barrier", opcode: :text}, state) do
+      msg = %Phoenix.Socket.Message{
+        topic: "lv:phx-1",
+        event: "diff",
+        payload: %{
+          0 => %{
+            2 => %{
+              k: %{0 => %{0 => "rows-1", 1 => :binary.copy("x", 6_000)}, kc: 1},
+              stream: ["0", [["rows-1", -1, nil, nil]], []]
+            }
+          },
+          e: [["scroll_stream", %{id: "rows-1"}]]
+        },
         join_ref: "1",
         ref: nil
       }
@@ -491,6 +512,40 @@ defmodule PhoenixWebTransport.QuicIntegrationTest do
 
     assert_receive {:socket_in, :text, "ctrl-hello"}, 5_000
     assert_receive {:socket_in, :binary, ^upload_chunk}, 5_000
+  end
+
+  @tag :tmp_dir
+  test "routes Phoenix 1.8 stream/3 updates onto bulk QUIC lanes with causal barriers end-to-end",
+       %{tmp_dir: dir} do
+    %{client: client, sid: sid} = start_wt_session(dir)
+
+    stream_lane = LaneSerializer.stream_lane_id([0, 2], "0")
+    {expected_slot, :bulk, _} = LaneScheduler.slot_for(LaneScheduler.new(), stream_lane, 6_100)
+    assert expected_slot > 0
+
+    send_client_frame(client, sid, :text, "stream_barrier")
+
+    received =
+      collect_lane_frames(client, sid, %{}, 5_000, %{0 => 1, expected_slot => 1})
+
+    [{:text, stream_json}] = received[expected_slot]
+    [{:text, barrier_json}] = received[0]
+
+    assert [
+             "1",
+             nil,
+             "lv:phx-1",
+             "diff",
+             %{"0" => %{"2" => %{"stream" => ["0", [["rows-1", -1, nil, nil]], []]}}}
+           ] = Jason.decode!(stream_json)
+
+    slot_key = Integer.to_string(expected_slot)
+
+    assert [
+             "__wt_barrier",
+             %{^slot_key => 1},
+             ["1", nil, "lv:phx-1", "diff", %{"e" => [["scroll_stream", %{"id" => "rows-1"}]]}]
+           ] = Jason.decode!(barrier_json)
   end
 
   defp start_wt_session(dir, opts \\ []) do

@@ -16,14 +16,20 @@ Do not implement deferred items unless their revisit trigger is met or the user 
 - **Revisit trigger**: user requests zero-open-UDP-port deployment behind Cloudflare or
   similar edge relays.
 
-### 2. Per-`stream/3` Insert Chunking inside `LaneSerializer`
+### 2. Level-2 Intra-Stream `stream/3` Insert Sub-Chunking inside `LaneSerializer`
 - **Context**: `docs/SPEC.md` §6 notes splitting a single large LiveView `stream/3` container
-  into independent sub-frames so one big stream update does not block siblings.
-- **Why deferred**: requires deeper coupling to `Phoenix.LiveView.Diff` internal stream
-  wire markers (`stream` tuples) and risks breaking across LiveView minor releases before
-  component-level lanes + priority scheduling are hardened.
-- **Revisit trigger**: benchmarks show single-container `stream/3` diffs dominating head-of-line
-  latency inside a live app where splitting by component (`cid`) is insufficient.
+  into independent sub-frames. **Level 1 (per-`stream/3` container lane isolation)** shipped
+  and is documented in `docs/scheduling-and-flow-control.md` (pure `stream/3` updates now
+  travel on deterministic dedicated lanes isolated from control lane `0`, other streams, and
+  `LiveComponent`s without patching `phoenix_live_view`).
+- **Why Level 2 (sub-chunking inserts within one single `stream/3` container) remains deferred**:
+  splitting one `stream/3` call's `inserts` list across multiple frames changes DOM patch
+  atomicity (order interaction between `at: 0` vs `at: -1` and `limit`, `phx-hook` `mounted()`
+  firing mid-batch, and Tailwind `only:block` empty-state flicker between `reset: true` and
+  subsequent chunks).
+- **Revisit trigger**: real-world benchmarks show a single multi-MB `stream/3` container
+  blocking *itself* on interactive updates even after Level 1 isolates it from control lane `0`
+  and sibling streams/components.
 
 ### 3. Serving Normal HTTP/3 GET/POST Routes on the QUIC Listener
 - **Context**: `Quic.Listener` currently rejects non-WebTransport HTTP/3 requests with `404`

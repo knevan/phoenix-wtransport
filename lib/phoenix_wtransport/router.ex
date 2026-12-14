@@ -15,8 +15,10 @@ defmodule PhoenixWebTransport.Router do
   """
 
   alias PhoenixWebTransport.{LaneSerializer, Origin}
+  alias PhoenixWebTransport.LaneSerializer.ComponentsOnly
 
   @default_serializer [{LaneSerializer, "~> 2.0.0"}]
+  @components_only_serializer [{ComponentsOnly, "~> 2.0.0"}]
   @default_subpath "/webtransport"
 
   defmodule Route do
@@ -190,8 +192,13 @@ defmodule PhoenixWebTransport.Router do
         :error_handler
       ])
 
+    split_streams? = pick_opt_bool(:split_streams, route_opts, wt_ep_opts, base_opts, true)
+
+    default_serializer =
+      if split_streams?, do: @default_serializer, else: @components_only_serializer
+
     merged_socket_opts =
-      [serializer: @default_serializer]
+      [serializer: default_serializer]
       |> Keyword.merge(inherited_opts)
       |> Keyword.merge(Keyword.get(base_opts, :socket_opts, []))
       |> Keyword.merge(Keyword.get(route_opts, :socket_opts, []))
@@ -225,11 +232,20 @@ defmodule PhoenixWebTransport.Router do
       Keyword.get(base_opts, key, default)
   end
 
+  defp pick_opt_bool(key, route_opts, wt_ep_opts, base_opts, default) do
+    cond do
+      Keyword.has_key?(route_opts, key) -> Keyword.fetch!(route_opts, key)
+      Keyword.has_key?(wt_ep_opts, key) -> Keyword.fetch!(wt_ep_opts, key)
+      Keyword.has_key?(base_opts, key) -> Keyword.fetch!(base_opts, key)
+      true -> default
+    end
+  end
+
   defp merge_inherited_opts(ws_opts, ep_opts, wt_opts) do
     ws_filtered = Keyword.drop(ws_opts, [:path, :serializer])
 
     top_filtered = Keyword.take(ep_opts, [:auth_token, :check_origin, :connect_info, :log])
-    wt_filtered = Keyword.drop(wt_opts, [:path])
+    wt_filtered = Keyword.drop(wt_opts, [:path, :split_streams])
 
     ws_filtered
     |> Keyword.merge(top_filtered)
