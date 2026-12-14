@@ -17,15 +17,11 @@ jobs:
           fetch-depth: 0
 
       - name: Generate release notes
-        id: git-cliff
-        uses: orhun/git-cliff-action@v4
-        with:
-          config: cliff.toml
-          args: --latest
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/release_notes.mjs --tag "${GITHUB_REF_NAME}" --output release_notes.md
 
       - name: Create or update GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          body: ${{ steps.git-cliff.outputs.content }}
+          body_path: release_notes.md
