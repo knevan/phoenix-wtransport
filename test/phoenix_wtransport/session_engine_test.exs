@@ -262,6 +262,8 @@ defmodule PhoenixWebTransport.SessionEngineTest do
 
       limited = SessionEngine.close_stream(limited, 4)
       assert SessionEngine.admit_stream?(limited, 8)
+      # Pending stream headers count toward max_client_streams.
+      refute SessionEngine.admit_stream?(limited, 8, 1)
     end
 
     test "reassembles multi-chunk frames split across header and body boundaries", %{

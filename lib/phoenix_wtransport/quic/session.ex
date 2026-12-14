@@ -22,6 +22,7 @@ defmodule PhoenixWebTransport.Quic.Session do
   @capsule_drain_session 0x78AE
   @max_capsule_buf 65_536
   @close_grace_ms 150
+  @default_auth_timeout_ms 5_000
   @chunk 65_536
   @backoff_ms {2, 5, 10, 20, 50}
 
@@ -41,6 +42,8 @@ defmodule PhoenixWebTransport.Quic.Session do
             waiting_control_open: false,
             retry: nil,
             retry_step: 0,
+            auth_timeout_ms: @default_auth_timeout_ms,
+            auth_timer: nil,
             started_at: nil,
             stop_emitted?: false,
             closing: false,
@@ -63,6 +66,7 @@ defmodule PhoenixWebTransport.Quic.Session do
       :check_origin,
       :connect_info,
       :auth_token,
+      :auth_timeout_ms,
       :code_reloader,
       :registry,
       :max_lanes,
@@ -144,6 +148,7 @@ defmodule PhoenixWebTransport.Quic.Session do
        engine: SessionEngine.new(opts),
        scheduler: LaneScheduler.new(opts),
        budget: Keyword.get(opts, :memory_budget),
+       auth_timeout_ms: Keyword.get(opts, :auth_timeout_ms, @default_auth_timeout_ms),
        started_at: System.monotonic_time()
      }}
   end
@@ -240,7 +245,7 @@ defmodule PhoenixWebTransport.Quic.Session do
       {:ok, engine} ->
         :ok = :quic_h3.send_response(h3, sid, 200, [])
         {:ok, engine} = SessionEngine.init_socket(engine)
-        state = %{state | session_id: sid, engine: engine}
+        state = %{state | session_id: sid, engine: engine} |> maybe_start_auth_timer()
         open_initial_control_lane(state)
 
       {:error, status, reason} ->
@@ -259,7 +264,7 @@ defmodule PhoenixWebTransport.Quic.Session do
   # is the session id, then length-prefixed frames.
   def handle_info({:quic_h3, _h3, {:stream_type_open, _dir, stream_id, _type}}, state)
       when rem(stream_id, 2) == 0 do
-    if SessionEngine.admit_stream?(state.engine, stream_id) do
+    if admit_client_stream?(state, stream_id) do
       {:noreply, put_in(state.stream_headers[stream_id], <<>>)}
     else
       :quic.reset_stream(state.qc, stream_id, @wt_session_gone)
@@ -350,6 +355,24 @@ defmodule PhoenixWebTransport.Quic.Session do
   end
 
   def handle_info(:retry_parked, state), do: {:noreply, retry_parked(state)}
+  def handle_info(:auth_timeout, %{closing: true} = state), do: {:noreply, state}
+
+  def handle_info(:auth_timeout, state) do
+    state = %{state | auth_timer: nil}
+
+    if SessionEngine.awaiting_auth?(state.engine) do
+      :telemetry.execute(
+        [:phoenix_wtransport, :session, :auth_timeout],
+        %{count: 1},
+        %{path: state.engine.path}
+      )
+
+      {:noreply, close_session(state, 1008, "auth timeout")}
+    else
+      {:noreply, state}
+    end
+  end
+
   def handle_info(:close_grace_timeout, state), do: {:stop, :normal, state}
 
   def handle_info({:DOWN, mon_ref, :process, _pid, _reason}, %{h3_mon: mon_ref} = state) do
@@ -390,6 +413,7 @@ defmodule PhoenixWebTransport.Quic.Session do
   @impl true
   def terminate(_reason, state) do
     cancel_timer(state.retry)
+    cancel_timer(state.auth_timer)
     cancel_timer(state.close_timer)
     demonitor_h3(state.h3_mon)
     MemoryBudget.release(state.budget, state.scheduler.parked_bytes)
@@ -483,7 +507,7 @@ defmodule PhoenixWebTransport.Quic.Session do
       Map.has_key?(state.engine.in_buf, stream_id) ->
         {true, data, state}
 
-      SessionEngine.admit_stream?(state.engine, stream_id) ->
+      admit_client_stream?(state, stream_id) ->
         strip_session_id(state, stream_id, data, fin)
 
       true ->
@@ -492,9 +516,39 @@ defmodule PhoenixWebTransport.Quic.Session do
     end
   end
 
+  defp admit_client_stream?(state, stream_id) do
+    Map.has_key?(state.stream_headers, stream_id) or
+      SessionEngine.admit_stream?(state.engine, stream_id, map_size(state.stream_headers))
+  end
+
+  defp maybe_start_auth_timer(%{engine: engine, auth_timeout_ms: timeout} = state)
+       when is_integer(timeout) and timeout > 0 do
+    if SessionEngine.awaiting_auth?(engine) do
+      %{state | auth_timer: Process.send_after(self(), :auth_timeout, timeout)}
+    else
+      state
+    end
+  end
+
+  defp maybe_start_auth_timer(state), do: state
+
+  defp maybe_cancel_auth_timer(%{auth_timer: nil} = state), do: state
+
+  defp maybe_cancel_auth_timer(%{engine: engine, auth_timer: ref} = state) do
+    if SessionEngine.awaiting_auth?(engine) do
+      state
+    else
+      cancel_timer(ref)
+      %{state | auth_timer: nil}
+    end
+  end
+
   defp dispatch_inbound_bytes(state, stream_id, true, rest_data) when rest_data != <<>> do
     {engine, actions} = SessionEngine.handle_in(state.engine, stream_id, rest_data)
-    execute_actions(%{state | engine: engine}, actions)
+
+    %{state | engine: engine}
+    |> maybe_cancel_auth_timer()
+    |> execute_actions(actions)
   end
 
   defp dispatch_inbound_bytes(state, _stream_id, _ready?, _rest_data), do: state
@@ -667,6 +721,7 @@ defmodule PhoenixWebTransport.Quic.Session do
 
   defp close_session(state, code, reason) do
     cancel_timer(state.retry)
+    cancel_timer(state.auth_timer)
     MemoryBudget.release(state.budget, state.scheduler.parked_bytes)
     emit_stop_telemetry(state, code)
     engine = SessionEngine.terminate(state.engine, {:closed, code, reason})
@@ -693,6 +748,7 @@ defmodule PhoenixWebTransport.Quic.Session do
         stop_emitted?: true,
         close_sent?: close_sent?,
         close_timer: timer,
+        auth_timer: nil,
         retry: nil
     }
   end
@@ -1203,6 +1259,12 @@ defmodule PhoenixWebTransport.Quic.Session do
   end
 
   defp drop_stream_state(state, stream_id) do
+    state = %{
+      state
+      | stream_headers: Map.delete(state.stream_headers, stream_id),
+        engine: SessionEngine.close_stream(state.engine, stream_id)
+    }
+
     case find_lane_by_stream(state.lanes, stream_id) do
       nil -> state
       0 -> state

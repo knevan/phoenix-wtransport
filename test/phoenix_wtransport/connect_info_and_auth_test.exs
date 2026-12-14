@@ -4,6 +4,7 @@ defmodule PhoenixWebTransport.ConnectInfoAndAuthTest do
   import Plug.Conn
   import Plug.Test
 
+  alias Elixir.Plug.CSRFProtection
   alias PhoenixWebTransport.{ConnectInfo, Frame, Plug, SessionEngine, Token}
 
   @secret String.duplicate("s", 64)
@@ -130,11 +131,16 @@ defmodule PhoenixWebTransport.ConnectInfoAndAuthTest do
           end
         )
 
+      {raw_csrf, masked_csrf} = generate_csrf_pair()
+
       authed_conn =
         :post
         |> conn("/_wt/token")
+        |> put_req_header("origin", "http://www.example.com")
+        |> put_req_header("sec-fetch-site", "same-origin")
+        |> put_req_header("x-csrf-token", masked_csrf)
         |> put_private(:phoenix_endpoint, SecretEndpoint)
-        |> put_private(:plug_session, %{"user_id" => 99, "_csrf_token" => "csrf"})
+        |> put_private(:plug_session, %{"user_id" => 99, "_csrf_token" => raw_csrf})
         |> Plug.call(plug_opts)
 
       assert authed_conn.halted
@@ -148,7 +154,10 @@ defmodule PhoenixWebTransport.ConnectInfoAndAuthTest do
       unauthed_conn =
         :post
         |> conn("/_wt/token")
+        |> put_req_header("origin", "http://www.example.com")
+        |> put_req_header("x-csrf-token", masked_csrf)
         |> put_private(:phoenix_endpoint, SecretEndpoint)
+        |> put_private(:plug_session, %{"_csrf_token" => raw_csrf})
         |> Plug.call(plug_opts)
 
       assert unauthed_conn.halted
@@ -165,6 +174,97 @@ defmodule PhoenixWebTransport.ConnectInfoAndAuthTest do
       passthrough_conn = :get |> conn("/") |> Plug.call(plug_opts)
       refute passthrough_conn.halted
       assert get_resp_header(passthrough_conn, "alt-svc") == [~s(h3=":4433"; ma=86400)]
+    end
+
+    test "Plug rejects cross-site, mismatched origin, missing origin, and invalid CSRF with 403" do
+      plug_opts = Plug.init(alt_svc: false)
+      {raw_csrf, masked_csrf} = generate_csrf_pair()
+
+      # 1. Cross-site Sec-Fetch-Site rejected even with valid CSRF
+      cross_site =
+        :post
+        |> conn("/_wt/token")
+        |> put_req_header("origin", "http://www.example.com")
+        |> put_req_header("sec-fetch-site", "cross-site")
+        |> put_req_header("x-csrf-token", masked_csrf)
+        |> put_private(:phoenix_endpoint, SecretEndpoint)
+        |> put_private(:plug_session, %{"_csrf_token" => raw_csrf})
+        |> Plug.call(plug_opts)
+
+      assert cross_site.halted
+      assert cross_site.status == 403
+      assert get_resp_header(cross_site, "cache-control") == ["no-store"]
+
+      # 2. Mismatched Origin rejected
+      bad_origin =
+        :post
+        |> conn("/_wt/token")
+        |> put_req_header("origin", "https://evil.example.test")
+        |> put_req_header("x-csrf-token", masked_csrf)
+        |> put_private(:phoenix_endpoint, SecretEndpoint)
+        |> put_private(:plug_session, %{"_csrf_token" => raw_csrf})
+        |> Plug.call(plug_opts)
+
+      assert bad_origin.halted
+      assert bad_origin.status == 403
+
+      # 3. Missing both Origin and Sec-Fetch-Site rejected
+      missing_origin =
+        :post
+        |> conn("/_wt/token")
+        |> put_req_header("x-csrf-token", masked_csrf)
+        |> put_private(:phoenix_endpoint, SecretEndpoint)
+        |> put_private(:plug_session, %{"_csrf_token" => raw_csrf})
+        |> Plug.call(plug_opts)
+
+      assert missing_origin.halted
+      assert missing_origin.status == 403
+
+      # 4. Missing or invalid CSRF token rejected
+      missing_csrf =
+        :post
+        |> conn("/_wt/token")
+        |> put_req_header("origin", "http://www.example.com")
+        |> put_private(:phoenix_endpoint, SecretEndpoint)
+        |> put_private(:plug_session, %{"_csrf_token" => raw_csrf})
+        |> Plug.call(plug_opts)
+
+      assert missing_csrf.halted
+      assert missing_csrf.status == 403
+
+      # 5. Explicit opt-out allows non-browser callers
+      opt_out = Plug.init(alt_svc: false, check_origin: false, verify_csrf: false)
+
+      allowed =
+        :post
+        |> conn("/_wt/token")
+        |> put_private(:phoenix_endpoint, SecretEndpoint)
+        |> put_private(:plug_session, %{"user_id" => 12})
+        |> Plug.call(opt_out)
+
+      assert allowed.halted
+      assert allowed.status == 200
+    end
+
+    test "Plug fetches lazy Plug.Session before reading CSRF and claims" do
+      plug_opts = Plug.init(alt_svc: false, require_auth: true)
+      {raw_csrf, masked_csrf} = generate_csrf_pair()
+
+      conn_with_lazy_session =
+        :post
+        |> conn("/_wt/token")
+        |> put_req_header("origin", "http://www.example.com")
+        |> put_req_header("x-csrf-token", masked_csrf)
+        |> put_private(:phoenix_endpoint, SecretEndpoint)
+        |> put_private(:plug_session_fetch, fn c ->
+          put_private(c, :plug_session, %{"user_id" => 55, "_csrf_token" => raw_csrf})
+        end)
+        |> Plug.call(plug_opts)
+
+      assert conn_with_lazy_session.halted
+      assert conn_with_lazy_session.status == 200
+      %{"token" => minted} = Jason.decode!(conn_with_lazy_session.resp_body)
+      assert {:ok, %{"user_id" => 55}} = Token.verify(@secret, minted)
     end
   end
 
@@ -232,5 +332,13 @@ defmodule PhoenixWebTransport.ConnectInfoAndAuthTest do
 
   defp get_session_fallback(conn, key) do
     conn.private |> Map.get(:plug_session, %{}) |> Map.get(key)
+  end
+
+  defp generate_csrf_pair do
+    CSRFProtection.delete_csrf_token()
+    masked = CSRFProtection.get_csrf_token()
+    raw = CSRFProtection.dump_state()
+    CSRFProtection.delete_csrf_token()
+    {raw, masked}
   end
 end

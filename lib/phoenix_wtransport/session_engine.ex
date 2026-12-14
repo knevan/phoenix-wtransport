@@ -108,11 +108,16 @@ defmodule PhoenixWebTransport.SessionEngine do
 
   @doc """
   Returns true when a new inbound client stream can be admitted without
-  exceeding `max_client_streams`.
+  exceeding `max_client_streams` (including `pending_headers` streams whose
+  session-id varint has not finished arriving yet).
   """
-  @spec admit_stream?(t(), term()) :: boolean()
-  def admit_stream?(%__MODULE__{in_buf: in_buf, max_client_streams: max}, stream_id) do
-    Map.has_key?(in_buf, stream_id) or map_size(in_buf) < max
+  @spec admit_stream?(t(), term(), non_neg_integer()) :: boolean()
+  def admit_stream?(
+        %__MODULE__{in_buf: in_buf, max_client_streams: max},
+        stream_id,
+        pending_headers \\ 0
+      ) do
+    Map.has_key?(in_buf, stream_id) or map_size(in_buf) + pending_headers < max
   end
 
   @doc """

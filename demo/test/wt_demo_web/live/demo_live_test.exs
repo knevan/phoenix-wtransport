@@ -28,7 +28,15 @@ defmodule WtDemoWeb.DemoLiveTest do
   end
 
   test "mints short-lived WebTransport session token via POST /_wt/token", %{conn: conn} do
-    conn = post(conn, "/_wt/token")
+    # Missing Origin / Sec-Fetch-Site is rejected by default same-origin protection.
+    assert json_response(post(conn, "/_wt/token"), 403) == %{"error" => "forbidden"}
+
+    conn =
+      conn
+      |> put_req_header("origin", "http://www.example.com")
+      |> put_req_header("sec-fetch-site", "same-origin")
+      |> post("/_wt/token")
+
     assert %{"token" => token, "expires_in" => 60} = json_response(conn, 200)
     assert {:ok, %{}} = PhoenixWebTransport.Token.verify(WtDemoWeb.Endpoint, token)
   end

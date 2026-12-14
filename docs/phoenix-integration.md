@@ -62,9 +62,30 @@ upstream Phoenix or Bandit HTTP/3 support.
   - *Rejected*: passing raw session cookies in query params or weakening CSRF/session checks.
 - **Supervision & Graceful Shutdown (`PhoenixWebTransport.Supervisor` & `Drainer`)**:
   - `Supervisor` starts `Registry` (`:duplicate`) -> `DynamicSupervisor` (`:temporary`
-    sessions) -> Listener -> `Drainer` so OTP reverse-order termination invokes `Drainer`
-    before the UDP listener stops, signalling live sessions (`:phoenix_wt_drain`) and
-    emitting `[:phoenix_wtransport, :drain]` telemetry.
+    sessions, optional `max_sessions` / `max_children`) -> Listener -> `Drainer` so OTP
+    reverse-order termination invokes `Drainer` before the UDP listener stops, signalling
+    live sessions (`:phoenix_wt_drain`) and emitting `[:phoenix_wtransport, :drain]`
+    telemetry.
+- **Security Hardening & Admission Control (2026-12-14 revision)**:
+  - **`PhoenixWebTransport.Plug` (`POST /_wt/token`)**: Because apps mount the Plug in
+    `Endpoint` right after `Plug.Session` (before `Router` / `Plug.CSRFProtection`), the
+    Plug now fetches lazy `Plug.Session` automatically when present and enforces both
+    `check_origin: :same_origin` (`Sec-Fetch-Site` + `Origin` matched against `conn` or
+    `endpoint.config(:url)`) and `verify_csrf: true` (`Plug.CSRFProtection.valid_state_and_csrf_token?/2`
+    on `x-csrf-token` / `_csrf_token`, respecting `plug_skip_csrf_protection`), rejecting
+    cross-site or forged requests with `403` + `cache-control: no-store`. Non-browser
+    callers can opt out explicitly with `check_origin: false, verify_csrf: false`.
+  - **Deferred pre-join auth timeout (`auth_timeout_ms`, default `5_000` ms)**: `Quic.Session`
+    arms a timer whenever `CONNECT` defers `socket.connect/1` awaiting an `:auth` frame and
+    closes idle unauthenticated sessions with `1008` (`"auth timeout"`) +
+    `[:phoenix_wtransport, :session, :auth_timeout]` telemetry.
+  - **Client stream header Slowloris bound**: `Quic.Session` counts pending
+    `stream_headers` alongside `SessionEngine.in_buf` against `max_client_streams` and cleans
+    up both maps on stream reset/stop-sending.
+  - **Session admission control (`max_sessions`, default `:infinity`)**: `Supervisor` passes
+    `max_children` to `DynamicSupervisor`, `Quic.Listener` forwards it to `erlang_quic`'s
+    `max_connections`, and `connection_handler` handles `{:error, reason}` without crashing
+    the listener while emitting `[:phoenix_wtransport, :listener, :rejected]`.
 
 ## Trade-offs
 

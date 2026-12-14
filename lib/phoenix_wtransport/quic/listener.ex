@@ -134,6 +134,7 @@ defmodule PhoenixWebTransport.Quic.Listener do
     :max_owner_queue,
     :max_datagram_frame_size,
     :datagram_recv_queue_len,
+    :max_connections,
     :cc_algorithm,
     :socket_backend
   ]
@@ -146,6 +147,7 @@ defmodule PhoenixWebTransport.Quic.Listener do
       |> Keyword.take(@forwarded_quic_opts)
       |> Map.new()
       |> maybe_put_cc_algorithm(Keyword.get(opts, :congestion_control))
+      |> maybe_put_max_connections(Keyword.get(opts, :max_sessions))
 
     quic_opts =
       forwarded_fc
@@ -174,9 +176,17 @@ defmodule PhoenixWebTransport.Quic.Listener do
       defer_requests_until_settings: true,
       stream_type_handler: &claim/3,
       connection_handler: fn quic_conn ->
-        {:ok, owner} = start_session(session_sup, quic_conn, session_opts)
-        # Requests are delivered to the owner; the per-request handler is a no-op.
-        %{owner: owner, handler: fn _conn, _sid, _method, _path, _headers -> :ok end}
+        case start_session(session_sup, quic_conn, session_opts) do
+          {:ok, owner} ->
+            # Requests are delivered to the owner; the per-request handler is a no-op.
+            %{owner: owner, handler: fn _conn, _sid, _method, _path, _headers -> :ok end}
+
+          {:error, reason} ->
+            emit_rejected_telemetry(reason)
+            Logger.warning("webtransport connection rejected: #{inspect(reason)}")
+            :quic.safe_close(quic_conn)
+            {:error, reason}
+        end
       end
     }
   end
@@ -198,6 +208,19 @@ defmodule PhoenixWebTransport.Quic.Listener do
     do: Map.put_new(map, :cc_algorithm, algo)
 
   defp maybe_put_cc_algorithm(map, _algo), do: map
+
+  defp maybe_put_max_connections(map, limit) when is_integer(limit) and limit >= 0,
+    do: Map.put_new(map, :max_connections, limit)
+
+  defp maybe_put_max_connections(map, _limit), do: map
+
+  defp emit_rejected_telemetry(reason) do
+    :telemetry.execute(
+      [:phoenix_wtransport, :listener, :rejected],
+      %{count: 1},
+      %{backend: :quic, reason: reason}
+    )
+  end
 
   # erlang_quic's quic_listener matches {gro_packets, ...} when socket_backend == :socket,
   # but quic_socket:open/2 falls back to gen_udp ({udp, ...} messages) on non-Linux OSes.

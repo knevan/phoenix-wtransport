@@ -199,6 +199,169 @@ defmodule PhoenixWebTransport.SupervisorAndDrainerTest do
              collect_connect_capsules(client1, sid1, <<>>, [], 5_000)
   end
 
+  @tag :tmp_dir
+  test "enforces auth_timeout_ms, stream_headers cap, and max_sessions admission control", %{
+    tmp_dir: dir
+  } do
+    {cert_path, _key_path} = Cert.ensure!(dir)
+
+    [{:Certificate, cert_der, :not_encrypted}] =
+      cert_path |> File.read!() |> :public_key.pem_decode()
+
+    test_pid = self()
+    auth_handler = :"wt_auth_timeout_#{System.unique_integer([:positive])}"
+    reject_handler = :"wt_rejected_#{System.unique_integer([:positive])}"
+
+    :telemetry.attach(
+      auth_handler,
+      [:phoenix_wtransport, :session, :auth_timeout],
+      fn event, meas, meta, _ -> send(test_pid, {:telemetry_event, event, meas, meta}) end,
+      nil
+    )
+
+    :telemetry.attach(
+      reject_handler,
+      [:phoenix_wtransport, :listener, :rejected],
+      fn event, meas, meta, _ -> send(test_pid, {:telemetry_event, event, meas, meta}) end,
+      nil
+    )
+
+    on_exit(fn ->
+      :telemetry.detach(auth_handler)
+      :telemetry.detach(reject_handler)
+    end)
+
+    # 1. auth_timeout_ms closes silent deferred-auth sessions with 1008
+    sup_auth =
+      start_supervised!(
+        {PhoenixWebTransport.Supervisor,
+         name: :"wt_auth_sup_#{System.unique_integer([:positive])}",
+         endpoint: MultiEndpoint,
+         port: 0,
+         cert_dir: dir,
+         register: false,
+         auth_timeout_ms: 80,
+         max_client_streams: 2},
+        id: :sup_auth
+      )
+
+    auth_port = PhoenixWebTransport.Supervisor.port(sup_auth)
+    client_timeout = connect_h3_client(auth_port, cert_der)
+    on_exit(fn -> safe_close(client_timeout) end)
+
+    {:ok, sid_timeout} =
+      :quic_h3.request(
+        client_timeout,
+        [
+          {<<":method">>, <<"CONNECT">>},
+          {<<":scheme">>, <<"https">>},
+          {<<":authority">>, <<"localhost:#{auth_port}">>},
+          {<<":path">>, <<"/chat/lobby/webtransport?wt_auth=1">>},
+          {<<":protocol">>, <<"webtransport">>}
+        ],
+        %{end_stream: false}
+      )
+
+    assert_receive {:quic_h3, ^client_timeout, {:response, ^sid_timeout, 200, _}}, 5_000
+    [timeout_session_pid] = PhoenixWebTransport.Supervisor.sessions(sup_auth)
+    timeout_ref = Process.monitor(timeout_session_pid)
+
+    assert {[{0x2843, <<1008::32, "auth timeout">>}], true} =
+             collect_connect_capsules(client_timeout, sid_timeout, <<>>, [], 5_000)
+
+    assert_receive {:telemetry_event, [:phoenix_wtransport, :session, :auth_timeout], %{count: 1},
+                    %{path: "/chat/:room"}},
+                   2_000
+
+    assert_receive {:DOWN, ^timeout_ref, :process, ^timeout_session_pid, :normal}, 2_000
+
+    # 2. stream_headers cap bounds Slowloris client streams before session-id varint finishes
+    client_cap = connect_h3_client(auth_port, cert_der)
+    on_exit(fn -> safe_close(client_cap) end)
+
+    {:ok, sid_cap} =
+      :quic_h3.request(
+        client_cap,
+        [
+          {<<":method">>, <<"CONNECT">>},
+          {<<":scheme">>, <<"https">>},
+          {<<":authority">>, <<"localhost:#{auth_port}">>},
+          {<<":path">>, <<"/live/webtransport">>},
+          {<<":protocol">>, <<"webtransport">>}
+        ],
+        %{end_stream: false}
+      )
+
+    assert_receive {:quic_h3, ^client_cap, {:response, ^sid_cap, 200, _}}, 5_000
+
+    qc_cap = :quic_h3.get_quic_conn(client_cap)
+
+    # Open 4 client bidi streams sending only the 0x41 WT_BIDI_SIGNAL type (no session id yet).
+    # With max_client_streams: 2, the 3rd and 4th must be reset and stream_headers bounded <= 2.
+    for _ <- 1..4 do
+      {:ok, bidi_sid} = :quic_h3.open_bidi_stream(client_cap, 0x41)
+      :ok = :quic.send_data(qc_cap, bidi_sid, :quic_varint.encode(0x41), false)
+    end
+
+    for _ <- 1..2 do
+      assert_receive {:quic_h3, ^client_cap, {:stream_type_reset, :bidi, _reset_sid, _code}},
+                     2_000
+    end
+
+    [cap_session_pid] = PhoenixWebTransport.Supervisor.sessions(sup_auth)
+    cap_state = :sys.get_state(cap_session_pid)
+    assert map_size(cap_state.stream_headers) + map_size(cap_state.engine.in_buf) <= 2
+
+    # 3. max_sessions enforces DynamicSupervisor max_children and emits :rejected telemetry
+    sup_cap =
+      start_supervised!(
+        {PhoenixWebTransport.Supervisor,
+         name: :"wt_cap_sup_#{System.unique_integer([:positive])}",
+         endpoint: MultiEndpoint,
+         port: 0,
+         cert_dir: dir,
+         register: false,
+         max_sessions: 1,
+         quic_opts: %{max_connections: :infinity}},
+        id: :sup_cap
+      )
+
+    cap_port = PhoenixWebTransport.Supervisor.port(sup_cap)
+    c1 = connect_h3_client(cap_port, cert_der)
+    on_exit(fn -> safe_close(c1) end)
+
+    {:ok, s1} =
+      :quic_h3.request(
+        c1,
+        [
+          {<<":method">>, <<"CONNECT">>},
+          {<<":scheme">>, <<"https">>},
+          {<<":authority">>, <<"localhost:#{cap_port}">>},
+          {<<":path">>, <<"/live/webtransport">>},
+          {<<":protocol">>, <<"webtransport">>}
+        ],
+        %{end_stream: false}
+      )
+
+    assert_receive {:quic_h3, ^c1, {:response, ^s1, 200, _}}, 5_000
+    assert [_] = PhoenixWebTransport.Supervisor.sessions(sup_cap)
+
+    # Second connection hits DynamicSupervisor :max_children and is declined cleanly
+    assert {:error, _reason} =
+             :quic_h3.connect("127.0.0.1", cap_port, %{
+               sync: true,
+               timeout: 1_500,
+               cacerts: [cert_der]
+             })
+
+    assert_receive {:telemetry_event, [:phoenix_wtransport, :listener, :rejected], %{count: 1},
+                    %{backend: :quic, reason: :max_children}},
+                   2_000
+
+    assert Process.alive?(sup_cap)
+    assert [_] = PhoenixWebTransport.Supervisor.sessions(sup_cap)
+  end
+
   defp connect_h3_client(port, cert_der) do
     {:ok, client} =
       :quic_h3.connect("127.0.0.1", port, %{

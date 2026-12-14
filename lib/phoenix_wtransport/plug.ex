@@ -8,6 +8,32 @@ defmodule PhoenixWebTransport.Plug do
     * Serves `POST /_wt/token` (configurable) using the browser's normal Plug
       session cookie to mint a short-lived signed `PhoenixWebTransport.Token`
       without exposing raw cookies or tokens in query strings
+    * Enforces same-origin (`Sec-Fetch-Site` / `Origin`) and CSRF token
+      (`x-csrf-token` or `_csrf_token`) verification by default so mounting
+      this plug in `Endpoint` before `Router` remains safe against cross-site
+      token-minting attacks
+
+  ## Options
+
+    * `:token_path` - path serving token minting (default `"/\_wt/token"`,
+      `false`/`nil` disables)
+    * `:alt_svc` - `true` (uses registered listener port), integer port, raw
+      header string, or `false` (default `true`)
+    * `:alt_svc_max_age` - `Alt-Svc` `ma` seconds (default `86_400`)
+    * `:token_max_age` - minted `PhoenixWebTransport.Token` TTL in seconds
+      (default `60`)
+    * `:token_salt` - salt passed to `PhoenixWebTransport.Token.sign/3`
+    * `:methods` - allowed HTTP methods for `:token_path` (default `["POST"]`)
+    * `:claims` - `fn conn -> {:ok, map} | {:error, reason} end` or MFA
+    * `:require_auth` - reject empty sessions with `401` when `:claims` is not
+      provided (default `false`)
+    * `:check_origin` - `:same_origin` (default, validates `Sec-Fetch-Site` and
+      `Origin` against `conn` or `endpoint.config(:url)`), `false` to disable,
+      or any `PhoenixWebTransport.Origin` policy (`true`, origin list, `:conn`,
+      or MFA)
+    * `:verify_csrf` - `true` (default) validates `x-csrf-token` header or
+      `_csrf_token` param against the Plug session token via
+      `Plug.CSRFProtection`; `false` disables CSRF verification
 
   ## Example
 
@@ -26,7 +52,7 @@ defmodule PhoenixWebTransport.Plug do
 
   import Plug.Conn
 
-  alias PhoenixWebTransport.Token
+  alias PhoenixWebTransport.{Origin, Token}
 
   @default_token_path "/_wt/token"
   @default_alt_svc_max_age 86_400
@@ -42,7 +68,9 @@ defmodule PhoenixWebTransport.Plug do
       token_salt: Keyword.get(opts, :token_salt, "phoenix_wtransport_connect"),
       methods: Keyword.get(opts, :methods, ["POST"]),
       claims: Keyword.get(opts, :claims),
-      require_auth: Keyword.get(opts, :require_auth, false)
+      require_auth: Keyword.get(opts, :require_auth, false),
+      check_origin: Keyword.get(opts, :check_origin, :same_origin),
+      verify_csrf: Keyword.get(opts, :verify_csrf, true)
     }
   end
 
@@ -60,13 +88,141 @@ defmodule PhoenixWebTransport.Plug do
 
   defp handle_token_request(%Plug.Conn{method: method} = conn, %{methods: methods} = config) do
     if method in methods do
-      mint_token_response(conn, config)
+      conn = maybe_fetch_session(conn)
+
+      with :ok <- check_origin(conn, config.check_origin),
+           :ok <- check_csrf(conn, config.verify_csrf) do
+        mint_token_response(conn, config)
+      else
+        {:error, _reason} ->
+          reject_forbidden(conn)
+      end
     else
       conn
       |> put_resp_header("cache-control", "no-store")
       |> send_resp(405, "")
       |> halt()
     end
+  end
+
+  defp maybe_fetch_session(%Plug.Conn{private: %{plug_session: _}} = conn), do: conn
+
+  defp maybe_fetch_session(%Plug.Conn{private: %{plug_session_fetch: _}} = conn) do
+    fetch_session(conn)
+  end
+
+  defp maybe_fetch_session(conn), do: conn
+
+  defp check_origin(_conn, false), do: :ok
+
+  defp check_origin(conn, :same_origin) do
+    sec_fetch_site = first_req_header(conn, "sec-fetch-site")
+    origin = first_req_header(conn, "origin")
+
+    cond do
+      sec_fetch_site != nil and sec_fetch_site not in ["same-origin", "none"] ->
+        {:error, :cross_site}
+
+      is_binary(origin) ->
+        if same_origin_conn?(conn, origin) or endpoint_origin_allowed?(conn, origin) do
+          :ok
+        else
+          {:error, :origin_not_allowed}
+        end
+
+      sec_fetch_site == "same-origin" ->
+        :ok
+
+      true ->
+        {:error, :origin_missing}
+    end
+  end
+
+  defp check_origin(conn, policy) do
+    origin = first_req_header(conn, "origin")
+    endpoint = Map.get(conn.private, :phoenix_endpoint)
+
+    case Origin.check(origin, endpoint, [check_origin: policy], conn_req_meta(conn)) do
+      :ok -> :ok
+      {:error, _status, reason} -> {:error, reason}
+    end
+  end
+
+  defp same_origin_conn?(conn, origin) do
+    case URI.parse(origin) do
+      %URI{scheme: scheme, host: host, port: port}
+      when is_binary(scheme) and is_binary(host) ->
+        scheme == Atom.to_string(conn.scheme) and host == conn.host and
+          (port || default_port(scheme)) == conn.port
+
+      _ ->
+        false
+    end
+  end
+
+  defp endpoint_origin_allowed?(conn, origin) do
+    case Map.get(conn.private, :phoenix_endpoint) do
+      endpoint when is_atom(endpoint) and not is_nil(endpoint) ->
+        Origin.check(origin, endpoint, check_origin: true) == :ok
+
+      _ ->
+        false
+    end
+  end
+
+  defp conn_req_meta(conn) do
+    %{
+      host: conn.host,
+      port: conn.port,
+      headers: conn.req_headers
+    }
+  end
+
+  defp default_port("https"), do: 443
+  defp default_port("http"), do: 80
+  defp default_port(_), do: nil
+
+  defp check_csrf(_conn, false), do: :ok
+
+  defp check_csrf(%Plug.Conn{private: %{plug_skip_csrf_protection: true}}, _verify), do: :ok
+
+  defp check_csrf(conn, true) do
+    session_token = conn.private |> Map.get(:plug_session, %{}) |> Map.get("_csrf_token")
+    req_token = first_req_header(conn, "x-csrf-token") || param_csrf_token(conn)
+
+    with state when is_binary(state) <- Plug.CSRFProtection.dump_state_from_session(session_token),
+         true <-
+           is_binary(req_token) and
+             Plug.CSRFProtection.valid_state_and_csrf_token?(state, req_token) do
+      :ok
+    else
+      _ -> {:error, :invalid_csrf}
+    end
+  end
+
+  defp first_req_header(conn, name) do
+    case get_req_header(conn, name) do
+      [value | _] -> value
+      [] -> nil
+    end
+  end
+
+  defp param_csrf_token(%Plug.Conn{body_params: %{"_csrf_token" => token}})
+       when is_binary(token),
+       do: token
+
+  defp param_csrf_token(%Plug.Conn{params: %{"_csrf_token" => token}})
+       when is_binary(token),
+       do: token
+
+  defp param_csrf_token(_conn), do: nil
+
+  defp reject_forbidden(conn) do
+    conn
+    |> put_resp_header("cache-control", "no-store")
+    |> put_resp_content_type("application/json")
+    |> send_resp(403, Phoenix.json_library().encode!(%{error: "forbidden"}))
+    |> halt()
   end
 
   defp mint_token_response(conn, config) do

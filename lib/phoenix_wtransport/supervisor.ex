@@ -87,9 +87,13 @@ defmodule PhoenixWebTransport.Supervisor do
       drain_timeout: Keyword.get(opts, :drain_timeout, 5_000)
     ]
 
+    max_sessions = validate_max_sessions!(Keyword.get(opts, :max_sessions, :infinity))
+
     children = [
       Supervisor.child_spec({Registry, keys: :duplicate, name: registry}, id: :registry),
-      Supervisor.child_spec({DynamicSupervisor, strategy: :one_for_one, name: session_sup},
+      Supervisor.child_spec(
+        {DynamicSupervisor,
+         strategy: :one_for_one, name: session_sup, max_children: max_sessions},
         id: :session_supervisor
       ),
       Supervisor.child_spec({listener_mod, listener_opts}, id: :listener),
@@ -97,6 +101,15 @@ defmodule PhoenixWebTransport.Supervisor do
     ]
 
     Supervisor.init(children, strategy: :one_for_one)
+  end
+
+  defp validate_max_sessions!(:infinity), do: :infinity
+
+  defp validate_max_sessions!(n) when is_integer(n) and n >= 0, do: n
+
+  defp validate_max_sessions!(other) do
+    raise ArgumentError,
+          "max_sessions must be a non-negative integer or :infinity, got: #{inspect(other)}"
   end
 
   defp child_pid!(supervisor, child_id) do

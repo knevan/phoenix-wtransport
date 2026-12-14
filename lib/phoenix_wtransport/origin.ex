@@ -126,7 +126,14 @@ defmodule PhoenixWebTransport.Origin do
 
   defp origin_allowed?(true, %URI{} = uri, endpoint, _req_meta) do
     url_conf = endpoint_config(endpoint, :url, [])
-    allowed_host = url_conf |> Keyword.get(:host) |> host_to_binary()
+
+    allowed_host =
+      if is_list(url_conf) do
+        url_conf |> Keyword.get(:host) |> host_to_binary()
+      else
+        nil
+      end
+
     allowed_host != nil and uri.host == allowed_host
   end
 
