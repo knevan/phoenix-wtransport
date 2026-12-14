@@ -1,7 +1,7 @@
 defmodule PhoenixWebTransport.MixProject do
   use Mix.Project
 
-  @version "0.1.0"
+  @version "0.2.0"
   @source_url "https://github.com/knevan/phoenix-wtransport"
 
   def project do
@@ -17,7 +17,7 @@ defmodule PhoenixWebTransport.MixProject do
           "one QUIC stream per component, shortest-message-first scheduling, " <>
           "built purely in Erlang on erlang_quic.",
       package: package(),
-      docs: [main: "readme", extras: ["README.md", "docs/SPEC.md", "LICENSE"]],
+      docs: docs(),
       source_url: @source_url
     ]
   end
@@ -49,11 +49,78 @@ defmodule PhoenixWebTransport.MixProject do
     ]
   end
 
+  defp docs do
+    [
+      main: "readme",
+      source_ref: "v#{@version}",
+      skip_undefined_reference_warnings_on: [
+        "docs/backends.md",
+        "docs/phoenix-integration.md"
+      ],
+      extras: [
+        "README.md",
+        "CHANGELOG.md",
+        "docs/SPEC.md",
+        "docs/backends.md",
+        "docs/phoenix-integration.md",
+        "docs/client-fallback.md",
+        "docs/scheduling-and-flow-control.md",
+        "docs/deferred-backlog.md",
+        "LICENSE"
+      ],
+      groups_for_extras: [
+        Guides: [
+          "README.md",
+          "CHANGELOG.md"
+        ],
+        Architecture: [
+          "docs/SPEC.md",
+          "docs/backends.md",
+          "docs/phoenix-integration.md",
+          "docs/client-fallback.md",
+          "docs/scheduling-and-flow-control.md",
+          "docs/deferred-backlog.md"
+        ]
+      ],
+      groups_for_modules: [
+        "Public API & Phoenix Integration": [
+          PhoenixWebTransport,
+          PhoenixWebTransport.Supervisor,
+          PhoenixWebTransport.Plug,
+          PhoenixWebTransport.Token,
+          PhoenixWebTransport.LiveView,
+          PhoenixWebTransport.Telemetry
+        ],
+        "Lane Serialization & Scheduling": [
+          PhoenixWebTransport.LaneSerializer,
+          PhoenixWebTransport.LaneSerializer.ComponentsOnly,
+          PhoenixWebTransport.Lanes,
+          PhoenixWebTransport.LaneScheduler,
+          PhoenixWebTransport.MemoryBudget
+        ],
+        "Protocol Core & Routing": [
+          PhoenixWebTransport.SessionEngine,
+          PhoenixWebTransport.Frame,
+          PhoenixWebTransport.Router,
+          PhoenixWebTransport.Origin,
+          PhoenixWebTransport.ConnectInfo,
+          PhoenixWebTransport.Drainer,
+          PhoenixWebTransport.Cert
+        ],
+        "QUIC Backend (erlang_quic)": [
+          PhoenixWebTransport.Backend,
+          PhoenixWebTransport.Quic.Listener,
+          PhoenixWebTransport.Quic.Session
+        ]
+      ]
+    ]
+  end
+
   defp package do
     [
       licenses: ["Apache-2.0"],
       links: %{"GitHub" => @source_url},
-      files: ~w(lib assets/js package.json mix.exs README.md LICENSE docs)
+      files: ~w(lib assets/js package.json mix.exs README.md CHANGELOG.md LICENSE docs)
     ]
   end
 end

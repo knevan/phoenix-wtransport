@@ -1,6 +1,6 @@
 {
   "name": "phoenix_wtransport",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "WebTransport transport class for phoenix.js and Phoenix LiveView",
   "license": "Apache-2.0",
   "main": "./assets/js/phoenix_wtransport.js",
