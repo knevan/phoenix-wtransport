@@ -62,4 +62,25 @@ defmodule PhoenixWebTransport.FrameTest do
       Frame.decode!(<<0::32>>)
     end
   end
+
+  test "encode_chunks/3 matches encode/2 across small and multi-chunk payloads" do
+    assert [single] = Frame.encode_chunks(:text, "hello", 64)
+    assert single == IO.iodata_to_binary(Frame.encode(:text, "hello"))
+
+    payload = :binary.copy(<<"abcdef0123">>, 25)
+    chunks = Frame.encode_chunks(:binary, payload, 32)
+    assert Enum.all?(chunks, &(byte_size(&1) <= 32))
+    assert IO.iodata_to_binary(chunks) == IO.iodata_to_binary(Frame.encode(:binary, payload))
+    assert {:ok, [{:binary, ^payload}], <<>>} = Frame.decode(IO.iodata_to_binary(chunks))
+  end
+
+  test "validate_header/2 checks partial, valid, oversized, and invalid headers" do
+    assert Frame.validate_header(<<>>, 100) == :more
+    assert Frame.validate_header(<<1, 2, 3>>, 100) == :more
+    assert Frame.validate_header(<<10::32>>, 100) == :more
+    assert Frame.validate_header(<<0::32>>, 100) == {:error, :invalid_frame_length}
+    assert Frame.validate_header(<<102::32>>, 100) == {:error, {:frame_too_large, 101, 100}}
+    assert Frame.validate_header(<<5::32, 99>>, 100) == {:error, {:invalid_frame_type, 99}}
+    assert Frame.validate_header(<<10::32, 0>>, 100) == {:ok, 14}
+  end
 end

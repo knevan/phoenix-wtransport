@@ -46,20 +46,49 @@ defmodule PhoenixWebTransport.Lanes do
     [{:datagram, {type, IO.iodata_to_binary(iodata)}}]
   end
 
-  def frames_for_push({:binary, iodata}) do
-    case IO.iodata_to_binary(iodata) do
-      <<"L", count::16, rest::binary>> ->
-        lane_frames(rest, count)
+  def frames_for_push({:binary, [<<tag, count::16>> | entries] = iodata})
+      when tag in [?L, ?B] do
+    case unpack_iodata_entries(entries, count, []) do
+      {:ok, frames} ->
+        if tag == ?B, do: split_barrier_frames(frames), else: frames
 
-      <<"B", count::16, rest::binary>> ->
-        rest
-        |> lane_frames(count)
-        |> split_barrier_frames()
-
-      bin ->
-        [{@control, {:binary, bin}}]
+      :fallback ->
+        frames_for_binary(IO.iodata_to_binary(iodata))
     end
   end
+
+  def frames_for_push({:binary, iodata}) do
+    frames_for_binary(IO.iodata_to_binary(iodata))
+  end
+
+  defp frames_for_binary(<<"L", count::16, rest::binary>>), do: lane_frames(rest, count)
+
+  defp frames_for_binary(<<"B", count::16, rest::binary>>) do
+    rest
+    |> lane_frames(count)
+    |> split_barrier_frames()
+  end
+
+  defp frames_for_binary(bin), do: [{@control, {:binary, bin}}]
+
+  defp unpack_iodata_entries([], 0, acc), do: {:ok, Enum.reverse(acc)}
+
+  defp unpack_iodata_entries([[<<lane::32, len::32>>, json] | rest], n, acc)
+       when n > 0 and is_binary(json) and byte_size(json) == len do
+    unpack_iodata_entries(rest, n - 1, [{lane, {:text, json}} | acc])
+  end
+
+  defp unpack_iodata_entries([[<<lane::32, len::32>>, json] | rest], n, acc) when n > 0 do
+    bin = IO.iodata_to_binary(json)
+
+    if byte_size(bin) == len do
+      unpack_iodata_entries(rest, n - 1, [{lane, {:text, bin}} | acc])
+    else
+      :fallback
+    end
+  end
+
+  defp unpack_iodata_entries(_other, _n, _acc), do: :fallback
 
   @doc """
   Wraps a control lane JSON payload with a causal barrier wait map

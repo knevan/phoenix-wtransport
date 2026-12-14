@@ -23,6 +23,7 @@ defmodule PhoenixWebTransport.SessionEngine do
   @default_max_frame_size Frame.default_max_frame_size()
   @default_max_in_buf_bytes 33_554_432
   @default_max_client_streams 64
+  @empty_stream_buf {[], 0, nil}
 
   defstruct endpoint: nil,
             socket: nil,
@@ -48,6 +49,8 @@ defmodule PhoenixWebTransport.SessionEngine do
           | :drain_session
           | {:close_session, close_code(), binary()}
 
+  @type stream_buf :: {[binary()], non_neg_integer(), pos_integer() | nil}
+
   @type t :: %__MODULE__{
           endpoint: module() | nil,
           socket: module() | nil,
@@ -60,7 +63,7 @@ defmodule PhoenixWebTransport.SessionEngine do
           max_client_streams: pos_integer(),
           socket_state: term() | nil,
           pending_connect: map() | nil,
-          in_buf: %{optional(term()) => binary()},
+          in_buf: %{optional(term()) => stream_buf()},
           in_buf_bytes: non_neg_integer(),
           closing: boolean(),
           terminated?: boolean()
@@ -176,7 +179,7 @@ defmodule PhoenixWebTransport.SessionEngine do
     if Map.has_key?(engine.in_buf, stream_id) do
       engine
     else
-      %{engine | in_buf: Map.put(engine.in_buf, stream_id, <<>>)}
+      %{engine | in_buf: Map.put(engine.in_buf, stream_id, @empty_stream_buf)}
     end
   end
 
@@ -187,8 +190,8 @@ defmodule PhoenixWebTransport.SessionEngine do
       {nil, _bufs} ->
         engine
 
-      {buf, rest_bufs} ->
-        %{engine | in_buf: rest_bufs, in_buf_bytes: max(0, engine.in_buf_bytes - byte_size(buf))}
+      {{_chunks, size, _needed}, rest_bufs} ->
+        %{engine | in_buf: rest_bufs, in_buf_bytes: max(0, engine.in_buf_bytes - size)}
     end
   end
 
@@ -202,14 +205,24 @@ defmodule PhoenixWebTransport.SessionEngine do
   def handle_in(%__MODULE__{socket_state: nil, pending_connect: nil} = engine, _stream_id, _data),
     do: {engine, []}
 
-  def handle_in(%__MODULE__{} = engine, stream_id, data) when is_binary(data) do
-    prev = Map.get(engine.in_buf, stream_id, <<>>)
-    prev_size = byte_size(prev)
+  def handle_in(%__MODULE__{} = engine, _stream_id, <<>>), do: {engine, []}
 
-    if engine.in_buf_bytes + byte_size(data) > engine.max_in_buf_bytes do
+  def handle_in(%__MODULE__{} = engine, stream_id, data) when is_binary(data) do
+    {prev_chunks, prev_size, prev_needed} = Map.get(engine.in_buf, stream_id, @empty_stream_buf)
+    data_size = byte_size(data)
+
+    if engine.in_buf_bytes + data_size > engine.max_in_buf_bytes do
       fail_inbound(engine, stream_id, prev_size, 1009, "inbound buffer exceeded")
     else
-      decode_and_process(engine, stream_id, prev <> data, prev_size)
+      accumulate_and_decode(
+        engine,
+        stream_id,
+        prev_chunks,
+        prev_size,
+        prev_needed,
+        data,
+        data_size
+      )
     end
   end
 
@@ -369,34 +382,125 @@ defmodule PhoenixWebTransport.SessionEngine do
 
   # -- Frame decoding & dispatch ---------------------------------------------
 
+  # Fast path: stream buffer is empty, so decode directly without list wrapping.
+  defp accumulate_and_decode(engine, stream_id, [], 0, nil, data, _data_size) do
+    decode_and_process(engine, stream_id, data, 0)
+  end
+
+  # Accumulating body chunks of a validated frame: O(1) prepend until complete.
+  defp accumulate_and_decode(engine, stream_id, prev_chunks, prev_size, needed, data, data_size)
+       when is_integer(needed) do
+    new_size = prev_size + data_size
+    new_chunks = [data | prev_chunks]
+
+    if new_size < needed do
+      engine = %{
+        engine
+        | in_buf: Map.put(engine.in_buf, stream_id, {new_chunks, new_size, needed}),
+          in_buf_bytes: engine.in_buf_bytes + data_size
+      }
+
+      {engine, []}
+    else
+      buffer = new_chunks |> Enum.reverse() |> IO.iodata_to_binary()
+      decode_and_process(engine, stream_id, buffer, prev_size)
+    end
+  end
+
+  # Previous buffer held 1..4 header bytes (needed == nil): validate the 5-byte
+  # header before flattening large body chunks.
+  defp accumulate_and_decode(engine, stream_id, prev_chunks, prev_size, nil, data, data_size) do
+    prefix_need = 5 - prev_size
+    new_size = prev_size + data_size
+
+    if data_size < prefix_need do
+      tiny = IO.iodata_to_binary([Enum.reverse(prev_chunks), data])
+      validate_partial_header(engine, stream_id, prev_size, tiny)
+    else
+      <<head_part::binary-size(^prefix_need), _::binary>> = data
+      header = IO.iodata_to_binary([Enum.reverse(prev_chunks), head_part])
+
+      case Frame.validate_header(header, engine.max_frame_size) do
+        {:ok, needed} when new_size < needed ->
+          engine = %{
+            engine
+            | in_buf: Map.put(engine.in_buf, stream_id, {[data | prev_chunks], new_size, needed}),
+              in_buf_bytes: engine.in_buf_bytes + data_size
+          }
+
+          {engine, []}
+
+        {:ok, _needed} ->
+          buffer = [data | prev_chunks] |> Enum.reverse() |> IO.iodata_to_binary()
+          decode_and_process(engine, stream_id, buffer, prev_size)
+
+        {:error, reason} ->
+          fail_decode_error(engine, stream_id, prev_size, reason)
+      end
+    end
+  end
+
+  defp validate_partial_header(engine, stream_id, prev_size, tiny) do
+    case Frame.validate_header(tiny, engine.max_frame_size) do
+      :more ->
+        next_bytes = engine.in_buf_bytes - prev_size + byte_size(tiny)
+
+        engine = %{
+          engine
+          | in_buf: Map.put(engine.in_buf, stream_id, {[tiny], byte_size(tiny), nil}),
+            in_buf_bytes: next_bytes
+        }
+
+        {engine, []}
+
+      {:error, reason} ->
+        fail_decode_error(engine, stream_id, prev_size, reason)
+    end
+  end
+
   defp decode_and_process(engine, stream_id, buffer, prev_size) do
     case Frame.decode(buffer, max_frame_size: engine.max_frame_size) do
       {:ok, frames, rest} ->
         commit_decoded(engine, stream_id, prev_size, frames, rest)
 
-      {:error, {:frame_too_large, _size, _max}} ->
-        fail_inbound(engine, stream_id, prev_size, 1009, "frame too large")
-
-      {:error, _reason} ->
-        fail_inbound(engine, stream_id, prev_size, 1002, "protocol error")
+      {:error, reason} ->
+        fail_decode_error(engine, stream_id, prev_size, reason)
     end
   end
 
+  defp fail_decode_error(engine, stream_id, prev_size, {:frame_too_large, _size, _max}) do
+    fail_inbound(engine, stream_id, prev_size, 1009, "frame too large")
+  end
+
+  defp fail_decode_error(engine, stream_id, prev_size, _reason) do
+    fail_inbound(engine, stream_id, prev_size, 1002, "protocol error")
+  end
+
   defp commit_decoded(engine, stream_id, prev_size, frames, rest) do
-    next_bytes = engine.in_buf_bytes - prev_size + byte_size(rest)
+    rest_size = byte_size(rest)
+    next_bytes = engine.in_buf_bytes - prev_size + rest_size
 
     if next_bytes > engine.max_in_buf_bytes do
       fail_inbound(engine, stream_id, prev_size, 1009, "inbound buffer exceeded")
     else
+      stream_buf = stream_buf_from_rest(rest, rest_size)
+
       engine = %{
         engine
-        | in_buf: Map.put(engine.in_buf, stream_id, rest),
+        | in_buf: Map.put(engine.in_buf, stream_id, stream_buf),
           in_buf_bytes: next_bytes
       }
 
       handle_decoded_frames(engine, frames)
     end
   end
+
+  defp stream_buf_from_rest(<<>>, 0), do: @empty_stream_buf
+
+  defp stream_buf_from_rest(<<len::32, _type::8, _::binary>> = rest, rest_size),
+    do: {[rest], rest_size, len + 4}
+
+  defp stream_buf_from_rest(rest, rest_size), do: {[rest], rest_size, nil}
 
   defp fail_inbound(engine, stream_id, prev_size, code, msg) do
     engine = drop_stream_buffer(engine, stream_id, prev_size)

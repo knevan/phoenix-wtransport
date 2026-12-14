@@ -111,7 +111,7 @@ defmodule PhoenixWebTransport.LaneSerializer do
     [
       <<tag::binary-size(1), length(frames)::16>>
       | Enum.map(frames, fn {lane, json} ->
-          [<<lane_int(lane)::32, IO.iodata_length(json)::32>>, json]
+          [<<lane_int(lane)::32, byte_size(json)::32>>, json]
         end)
     ]
   end
@@ -119,5 +119,5 @@ defmodule PhoenixWebTransport.LaneSerializer do
   defp lane_int(lane) when is_integer(lane), do: lane
   defp lane_int(lane) when is_binary(lane), do: String.to_integer(lane)
 
-  defp encode_json(data), do: Phoenix.json_library().encode_to_iodata!(data)
+  defp encode_json(data), do: Phoenix.json_library().encode!(data)
 end

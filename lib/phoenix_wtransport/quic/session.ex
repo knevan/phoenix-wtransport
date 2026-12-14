@@ -732,18 +732,20 @@ defmodule PhoenixWebTransport.Quic.Session do
       close_frame_too_large(state, slot, payload_size)
     else
       urgency = Lanes.urgency(payload_size)
-      frame_chunks = type |> Frame.encode(payload) |> IO.iodata_to_binary() |> chunk_binary()
+      frame_chunks = Frame.encode_chunks(type, payload, @chunk)
+      frame_wire_bytes = payload_size + 5
 
       case ensure_lane(state, slot) do
         {:ok, target_slot, header_chunks, state} ->
-          all_chunks = header_chunks ++ frame_chunks
+          {all_chunks, added_bytes} =
+            prepend_header_chunks(header_chunks, frame_chunks, frame_wire_bytes)
 
           outbound = %{
             lane: lane,
             target_slot: target_slot,
             tier: tier,
             chunks: all_chunks,
-            added_bytes: chunk_bytes(all_chunks),
+            added_bytes: added_bytes,
             payload_size: payload_size,
             urgency: urgency
           }
@@ -751,7 +753,7 @@ defmodule PhoenixWebTransport.Quic.Session do
           do_enqueue_and_drain(state, outbound)
 
         {:defer_control, state} ->
-          enqueue_deferred_control(state, frame_chunks, payload_size, urgency)
+          enqueue_deferred_control(state, frame_chunks, frame_wire_bytes, payload_size, urgency)
 
         {:error, reason, state} ->
           Logger.info(
@@ -910,9 +912,7 @@ defmodule PhoenixWebTransport.Quic.Session do
     state
   end
 
-  defp enqueue_deferred_control(state, frame_chunks, payload_size, urgency) do
-    added_bytes = chunk_bytes(frame_chunks)
-
+  defp enqueue_deferred_control(state, frame_chunks, added_bytes, payload_size, urgency) do
     case reserve_budget(state, added_bytes) do
       :deny ->
         close_budget_exceeded(state, 0, added_bytes)
@@ -1296,9 +1296,11 @@ defmodule PhoenixWebTransport.Quic.Session do
   defp cancel_timer(nil), do: :ok
   defp cancel_timer(ref), do: Process.cancel_timer(ref)
 
+  defp prepend_header_chunks([], frame_chunks, frame_wire_bytes),
+    do: {frame_chunks, frame_wire_bytes}
+
+  defp prepend_header_chunks([header], frame_chunks, frame_wire_bytes),
+    do: {[header | frame_chunks], byte_size(header) + frame_wire_bytes}
+
   defp chunk_bytes(chunks), do: Enum.reduce(chunks, 0, &(byte_size(&1) + &2))
-
-  defp chunk_binary(bin) when byte_size(bin) <= @chunk, do: [bin]
-
-  defp chunk_binary(<<head::binary-size(@chunk), rest::binary>>), do: [head | chunk_binary(rest)]
 end

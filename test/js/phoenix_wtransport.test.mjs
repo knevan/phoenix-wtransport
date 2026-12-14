@@ -810,3 +810,45 @@ test("sendDatagram routes via WebSocket when in fallback mode", () => {
   assert.deepEqual(MockWS.instances[0].sent, ["ephemeral-ping"])
   assert.equal(conn.getStats().datagramFallbacks, 1)
 })
+
+test("reassembles frames across 1-byte chunks, empty payloads, and non-canonical barrier JSON", async () => {
+  const MockWT = makeMockWebTransportClass(wt => {
+    wt.readyDeferred.resolve()
+  })
+  const MockWS = makeMockWebSocketClass()
+
+  const Transport = WebTransportTransport.configure({
+    wtUrl: "https://localhost:4433/live/webtransport",
+    WebTransport: MockWT,
+    WebSocket: MockWS,
+    storage: makeMemoryStorage()
+  })
+
+  const conn = new Transport("wss://localhost/live/websocket")
+  const received = []
+  conn.onmessage = ev => received.push(ev.data)
+  await flushMicrotasks()
+
+  const laneBytes = encodeServerLane(1, [
+    {type: 0, payload: ""},
+    {type: 0, payload: "chunked-text"},
+    {type: 1, payload: new Uint8Array([9, 8, 7])}
+  ])
+
+  const oneByteChunks = []
+  for(let i = 0; i < laneBytes.length; i++){
+    oneByteChunks.push(laneBytes.subarray(i, i + 1))
+  }
+  await conn.readLane(makeReadableFromChunks(oneByteChunks))
+
+  assert.equal(received.length, 3)
+  assert.equal(received[0], "")
+  assert.equal(received[1], "chunked-text")
+  assert.deepEqual(Array.from(new Uint8Array(received[2])), [9, 8, 7])
+
+  // Non-canonical whitespace in barrier JSON falls back cleanly to JSON.parse.
+  const spacedBarrier = '["__wt_barrier", {"1": 1}, ["1", null, "lv:phx-1", "diff", {"e": [["ok", {}]]}]]'
+  conn._dispatchTextFrame(0, spacedBarrier)
+  assert.equal(received.length, 4)
+  assert.equal(received[3], '["1",null,"lv:phx-1","diff",{"e":[["ok",{}]]}]')
+})

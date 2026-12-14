@@ -42,6 +42,55 @@ defmodule PhoenixWebTransport.Frame do
   end
 
   @doc """
+  Encodes a binary `payload` into length-prefixed binary chunks of at most
+  `chunk_size` bytes without copying the entire payload when it exceeds
+  `chunk_size`.
+  """
+  @spec encode_chunks(frame_type(), binary(), pos_integer()) :: [binary()]
+  def encode_chunks(type, payload, chunk_size)
+      when type in [:text, :binary, :auth] and is_binary(payload) and is_integer(chunk_size) and
+             chunk_size >= 5 do
+    payload_size = byte_size(payload)
+    header = <<payload_size + 1::32, type_byte(type)>>
+
+    if payload_size + 5 <= chunk_size do
+      [<<header::binary, payload::binary>>]
+    else
+      first_len = chunk_size - 5
+      <<first::binary-size(^first_len), rest::binary>> = payload
+      [<<header::binary, first::binary>> | slice_chunks(rest, chunk_size)]
+    end
+  end
+
+  @doc """
+  Validates the leading 4- or 5-byte frame header before buffering an entire
+  payload.
+
+  Returns:
+    * `{:ok, frame_bytes}` (where `frame_bytes = len + 4`) when all 5 header
+      bytes are valid
+    * `:more` when fewer than 5 bytes are available and any present length
+      prefix is within bounds
+    * `{:error, decode_error()}` when the length or frame type is invalid
+  """
+  @spec validate_header(binary(), non_neg_integer()) ::
+          {:ok, pos_integer()} | :more | {:error, decode_error()}
+  def validate_header(<<0::32, _rest::binary>>, _max_size),
+    do: {:error, :invalid_frame_length}
+
+  def validate_header(<<len::32, _rest::binary>>, max_size) when len - 1 > max_size,
+    do: {:error, {:frame_too_large, len - 1, max_size}}
+
+  def validate_header(<<_len::32, type::8, _rest::binary>>, _max_size)
+      when type not in @valid_types,
+      do: {:error, {:invalid_frame_type, type}}
+
+  def validate_header(<<len::32, _type::8, _rest::binary>>, _max_size),
+    do: {:ok, len + 4}
+
+  def validate_header(bin, _max_size) when is_binary(bin), do: :more
+
+  @doc """
   Decodes complete frames from `buffer`, returning `{:ok, frames, rest}` or
   `{:error, reason}`.
 
@@ -99,6 +148,13 @@ defmodule PhoenixWebTransport.Frame do
   end
 
   defp do_decode(buffer, _max_size, acc), do: {:ok, Enum.reverse(acc), buffer}
+
+  defp slice_chunks(bin, chunk_size) when byte_size(bin) <= chunk_size, do: [bin]
+
+  defp slice_chunks(bin, chunk_size) do
+    <<head::binary-size(^chunk_size), rest::binary>> = bin
+    [head | slice_chunks(rest, chunk_size)]
+  end
 
   defp type_byte(:text), do: @text
   defp type_byte(:binary), do: @binary

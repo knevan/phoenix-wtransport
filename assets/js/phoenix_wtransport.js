@@ -326,46 +326,43 @@ export default class WebTransportTransport {
     }
   }
 
-  // Frames can be tens of megabytes. Chunks are kept in a list and joined
-  // once per frame, so reading stays linear and the page keeps draining,
-  // which lets the browser keep extending the stream's flow-control window.
+  // Frames can be tens of megabytes. Chunks are kept in a cursor-indexed queue
+  // and joined once per frame, so reading stays strictly linear and the page
+  // keeps draining, letting the browser extend the stream's flow-control window.
   async readLane(stream, attemptId = this._attemptId){
     const reader = stream.getReader()
-    const chunks = []
-    let pending = 0
+    const queue = new ChunkQueue()
     let lane = null
     let need = null      // bytes of the frame being assembled (4 + len)
     try {
       while(this._isAttemptActive(attemptId)){
         const {value, done} = await reader.read()
         if(done || !this._isAttemptActive(attemptId)){ break }
-        chunks.push(value)
-        pending += value.length
+        queue.push(value)
         while(true){
           if(lane === null){
-            if(pending < 4){ break }
-            lane = readUint32(take(chunks, 4), 0)
-            pending -= 4
+            if(queue.length < 4){ break }
+            lane = readUint32(queue.take(4), 0)
             this._closedLanes.delete(lane)
             this._laneRecvSeq[lane] = 0
             this._stats.lanes[lane] = this._stats.lanes[lane] || {frames: 0, bytes: 0}
             continue
           }
           if(need === null){
-            if(pending < 4){ break }
-            need = readUint32(peek(chunks, 4), 0) + 4
+            if(queue.length < 4){ break }
+            const len = queue.peekUint32()
+            if(len < 1){
+              this.fail(new Error("invalid frame length"))
+              return
+            }
+            need = len + 4
           }
-          if(pending < need){ break }
-          const frame = take(chunks, need)
-          pending -= need
+          if(queue.length < need){ break }
           const len = need - 4
           need = null
-          if(len < 1){
-            this.fail(new Error("invalid frame length"))
-            return
-          }
-          const type = frame[4]
-          const payload = frame.subarray(5, 4 + len)
+          const header = queue.take(5)
+          const type = header[4]
+          const payload = queue.take(len - 1)
           this._laneRecvSeq[lane] = (this._laneRecvSeq[lane] || 0) + 1
           this._stats.frames += 1
           this._stats.bytes += len
@@ -375,7 +372,10 @@ export default class WebTransportTransport {
           if(type === FRAME_TEXT){
             this._dispatchTextFrame(lane, decoder.decode(payload))
           } else if(type === FRAME_BINARY){
-            this.onmessage({data: payload.slice().buffer})
+            const buffer = (payload.byteOffset === 0 && payload.byteLength === payload.buffer.byteLength)
+              ? payload.buffer
+              : payload.slice().buffer
+            this.onmessage({data: buffer})
             if(lane !== 0){ this._flushBarriers() }
           }
         }
@@ -812,26 +812,17 @@ export default class WebTransportTransport {
       return
     }
 
-    if(text.startsWith(BARRIER_PREFIX)){
-      let parsed
-      try {
-        parsed = JSON.parse(text)
-      } catch(_e){
-        parsed = null
+    const barrier = unwrapBarrierText(text)
+    if(barrier){
+      this._stats.causalBarriers += 1
+      this._emitStats()
+      const {waitMap, innerData} = barrier
+      if(this._barrierQueue.length === 0 && this._isBarrierSatisfied(waitMap)){
+        this.onmessage({data: innerData})
+      } else {
+        this._enqueueBarrier(waitMap, innerData)
       }
-
-      if(Array.isArray(parsed) && parsed[0] === "__wt_barrier" && parsed.length === 3 && parsed[1] && typeof parsed[1] === "object"){
-        this._stats.causalBarriers += 1
-        this._emitStats()
-        const waitMap = parsed[1]
-        const innerData = JSON.stringify(parsed[2])
-        if(this._barrierQueue.length === 0 && this._isBarrierSatisfied(waitMap)){
-          this.onmessage({data: innerData})
-        } else {
-          this._enqueueBarrier(waitMap, innerData)
-        }
-        return
-      }
+      return
     }
 
     if(this._barrierQueue.length === 0){
@@ -1010,37 +1001,122 @@ function hexToBytes(hex){
   return out
 }
 
-// Removes `n` bytes from the front of the chunk list as one Uint8Array.
-function take(chunks, n){
-  const out = new Uint8Array(n)
-  let filled = 0
-  while(filled < n){
-    const chunk = chunks[0]
-    const want = n - filled
-    if(chunk.length <= want){
-      out.set(chunk, filled)
-      filled += chunk.length
-      chunks.shift()
-    } else {
-      out.set(chunk.subarray(0, want), filled)
-      chunks[0] = chunk.subarray(want)
-      filled += want
+function unwrapBarrierText(text){
+  if(!text.startsWith(BARRIER_PREFIX)){ return null }
+
+  // Fast path for Lanes.encode_barrier/2 wire format:
+  //   ["__wt_barrier",{"1":5,"2":3},<original_json>]
+  // Parses only the small waitMap object and slices the inner JSON verbatim.
+  if(text.endsWith("]") && text.charCodeAt(BARRIER_PREFIX.length) === 123){
+    const closeBrace = text.indexOf("}", BARRIER_PREFIX.length)
+    if(closeBrace !== -1 && text.charCodeAt(closeBrace + 1) === 44){
+      try {
+        const waitMap = JSON.parse(text.slice(BARRIER_PREFIX.length, closeBrace + 1))
+        if(waitMap && typeof waitMap === "object" && !Array.isArray(waitMap)){
+          const innerData = text.slice(closeBrace + 2, -1)
+          if(innerData.length > 0){
+            return {waitMap, innerData}
+          }
+        }
+      } catch(_e){
+        // Fall through to full JSON.parse fallback.
+      }
     }
   }
-  return out
+
+  try {
+    const parsed = JSON.parse(text)
+    if(
+      Array.isArray(parsed) &&
+      parsed[0] === "__wt_barrier" &&
+      parsed.length === 3 &&
+      parsed[1] &&
+      typeof parsed[1] === "object" &&
+      !Array.isArray(parsed[1])
+    ){
+      return {waitMap: parsed[1], innerData: JSON.stringify(parsed[2])}
+    }
+  } catch(_e){
+    // Not a valid barrier envelope; treat as ordinary frame.
+  }
+
+  return null
 }
 
-// Copies the first `n` bytes without consuming them.
-function peek(chunks, n){
-  const out = new Uint8Array(n)
-  let filled = 0
-  for(const chunk of chunks){
-    if(filled >= n){ break }
-    const part = chunk.subarray(0, Math.min(chunk.length, n - filled))
-    out.set(part, filled)
-    filled += part.length
+// Cursor-indexed FIFO chunk buffer providing amortized O(1) dequeue.
+class ChunkQueue {
+  constructor(){
+    this.chunks = []
+    this.head = 0
+    this.length = 0
   }
-  return out
+
+  push(chunk){
+    if(chunk && chunk.length > 0){
+      this.chunks.push(chunk)
+      this.length += chunk.length
+    }
+  }
+
+  peekUint32(){
+    const first = this.chunks[this.head]
+    if(first.length >= 4){
+      return readUint32(first, 0)
+    }
+    const buf = new Uint8Array(4)
+    let filled = 0
+    for(let i = this.head; i < this.chunks.length && filled < 4; i++){
+      const chunk = this.chunks[i]
+      const want = 4 - filled
+      if(chunk.length <= want){
+        buf.set(chunk, filled)
+        filled += chunk.length
+      } else {
+        buf.set(chunk.subarray(0, want), filled)
+        filled += want
+      }
+    }
+    return readUint32(buf, 0)
+  }
+
+  take(n){
+    if(n === 0){ return new Uint8Array(0) }
+    const first = this.chunks[this.head]
+    if(first.length === n){
+      this.head += 1
+      this.length -= n
+      this._compactIfNeeded()
+      return first
+    }
+    const out = new Uint8Array(n)
+    let filled = 0
+    while(filled < n){
+      const chunk = this.chunks[this.head]
+      const want = n - filled
+      if(chunk.length <= want){
+        out.set(chunk, filled)
+        filled += chunk.length
+        this.head += 1
+      } else {
+        out.set(chunk.subarray(0, want), filled)
+        this.chunks[this.head] = chunk.subarray(want)
+        filled += want
+      }
+    }
+    this.length -= n
+    this._compactIfNeeded()
+    return out
+  }
+
+  _compactIfNeeded(){
+    if(this.head === this.chunks.length){
+      this.chunks.length = 0
+      this.head = 0
+    } else if(this.head >= 64 && this.head * 2 >= this.chunks.length){
+      this.chunks = this.chunks.slice(this.head)
+      this.head = 0
+    }
+  }
 }
 
 function readUint32(buf, offset){

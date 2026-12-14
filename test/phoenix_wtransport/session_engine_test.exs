@@ -263,5 +263,42 @@ defmodule PhoenixWebTransport.SessionEngineTest do
       limited = SessionEngine.close_stream(limited, 4)
       assert SessionEngine.admit_stream?(limited, 8)
     end
+
+    test "reassembles multi-chunk frames split across header and body boundaries", %{
+      engine: engine
+    } do
+      f1 = IO.iodata_to_binary(Frame.encode(:text, "ping"))
+      f2 = IO.iodata_to_binary(Frame.encode(:binary, String.duplicate("x", 60)))
+      stream_bytes = f1 <> f2
+
+      slices =
+        stream_bytes
+        |> :binary.bin_to_list()
+        |> Enum.chunk_every(2)
+        |> Enum.map(&:binary.list_to_bin/1)
+
+      {final_engine, actions} =
+        Enum.reduce(slices, {engine, []}, fn chunk, {eng, acc} ->
+          {next_eng, acts} = SessionEngine.handle_in(eng, 0, chunk)
+          {next_eng, acc ++ acts}
+        end)
+
+      assert actions == [{:push, 0, {:text, "pong"}}]
+      assert final_engine.in_buf_bytes == 0
+      assert final_engine.socket_state.in_msgs == [String.duplicate("x", 60)]
+
+      # Oversized 4-byte length split across 2+2 bytes is rejected immediately at byte 4.
+      <<hi::binary-size(2), lo::binary-size(2)>> = <<200::32>>
+      {eng1, []} = SessionEngine.handle_in(engine, 0, hi)
+      {eng2, err_actions} = SessionEngine.handle_in(eng1, 0, lo)
+      assert eng2.closing
+      assert err_actions == [{:close_session, 1009, "frame too large"}]
+
+      # Invalid frame type arriving on byte 5 after 4-byte length is rejected immediately.
+      {eng3, []} = SessionEngine.handle_in(engine, 0, <<10::32>>)
+      {eng4, bad_type_actions} = SessionEngine.handle_in(eng3, 0, <<99, "abcdef">>)
+      assert eng4.closing
+      assert bad_type_actions == [{:close_session, 1002, "protocol error"}]
+    end
   end
 end
